@@ -792,13 +792,16 @@ fn open_with_entries(p: &std::path::Path) -> Vec<MenuEntry> {
 }
 
 fn icon_image(icon: &str) -> gtk::Image {
-    if let Some(s) = icon.strip_prefix("gicon:") {
+    let img = if let Some(s) = icon.strip_prefix("gicon:") {
         gio::Icon::for_string(s)
             .map(|i| gtk::Image::from_gicon(&i))
             .unwrap_or_else(|_| gtk::Image::from_icon_name("application-x-executable"))
     } else {
         gtk::Image::from_icon_name(icon)
-    }
+    };
+    // Row text sits a little above its box's centre; raise the icon 1px to match.
+    img.set_margin_bottom(2);
+    img
 }
 
 fn menu_widget(e: &MenuEntry) -> gtk::Widget {
