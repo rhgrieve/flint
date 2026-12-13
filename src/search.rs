@@ -299,7 +299,8 @@ pub fn spawn_file_indexer(cfg: FilesConfig) -> Arc<RwLock<Vec<FileEntry>>> {
 // ---------- worker ----------
 
 pub struct Searcher {
-    pub apps: Vec<Item>,
+    /// Replaced when apps are installed or removed (see main.rs).
+    pub apps: Arc<RwLock<Vec<Item>>>,
     pub settings: Vec<Item>,
     pub files: Arc<RwLock<Vec<FileEntry>>>,
     pub history: Arc<Mutex<Vec<Entry>>>,
@@ -388,7 +389,7 @@ impl Searcher {
         if q.is_empty() && scoped {
             let items: Vec<Item> = match scope {
                 Some(Kind::App) => {
-                    let mut apps = self.apps.clone();
+                    let mut apps = self.apps.read().unwrap().clone();
                     sort_by_frecency(&mut apps, &frec);
                     apps
                 }
@@ -400,7 +401,7 @@ impl Searcher {
         }
 
         if q.is_empty() {
-            let mut apps = self.apps.clone();
+            let mut apps = self.apps.read().unwrap().clone();
             sort_by_frecency(&mut apps, &frec);
             apps.truncate(6);
             let recents: Vec<Item> = history.iter().take(3).map(|e| recent_item(e, &self.workspace)).collect();
@@ -489,7 +490,7 @@ impl Searcher {
             v.truncate(kind.cap_scoped(scoped));
             v
         };
-        let apps = if want(Kind::App) { score_items(&self.apps, Kind::App, m) } else { vec![] };
+        let apps = if want(Kind::App) { score_items(&self.apps.read().unwrap(), Kind::App, m) } else { vec![] };
         let settings = if want(Kind::Setting) { score_items(&self.settings, Kind::Setting, m) } else { vec![] };
         let recents = if want(Kind::Recent) {
             let all: Vec<Item> = history.iter().map(|e| recent_item(e, &self.workspace)).collect();

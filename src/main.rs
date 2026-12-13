@@ -128,9 +128,19 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
     let frecency = Arc::new(Mutex::new(Frecency::load()));
     let history = Arc::new(Mutex::new(history::load()));
     let (res_tx, res_rx) = async_channel::unbounded();
+    let apps = Arc::new(std::sync::RwLock::new(load_apps()));
+    // Pick up apps installed or removed while the daemon runs. GIO only
+    // reports changes after the app list has been read once, as above.
+    let monitor = gio::AppInfoMonitor::get();
+    {
+        let apps = apps.clone();
+        monitor.connect_changed(move |_| *apps.write().unwrap() = load_apps());
+    }
+    // The monitor stops reporting once dropped.
+    std::mem::forget(monitor);
     let search_tx = search::spawn_worker(
         Searcher {
-            apps: load_apps(),
+            apps: apps.clone(),
             settings: search::settings_items(&cfg),
             files: search::spawn_file_indexer(cfg.files.clone()),
             history: history.clone(),
