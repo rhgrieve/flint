@@ -449,7 +449,13 @@ impl Hud {
         l.set_wrap(true);
         l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
         b.append(&l);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        // Options flow onto new lines, and long ones (codex quotes the whole
+        // command) wrap inside their button, so the card never widens.
+        let row = gtk::FlowBox::new();
+        row.set_selection_mode(gtk::SelectionMode::None);
+        row.set_max_children_per_line(8);
+        row.set_column_spacing(6);
+        row.set_row_spacing(6);
         for o in &options {
             let key = match o.kind.as_str() {
                 "allow_once" => "y ",
@@ -457,14 +463,23 @@ impl Hud {
                 "reject_once" => "n ",
                 _ => "",
             };
-            let btn = gtk::Button::with_label(&format!("{key}{}", o.name));
+            let bl = gtk::Label::new(Some(&format!("{key}{}", o.name)));
+            bl.set_wrap(true);
+            bl.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+            bl.set_max_width_chars(48);
+            bl.set_xalign(0.0);
+            let btn = gtk::Button::new();
+            btn.set_child(Some(&bl));
             let (w, cc, oid, rq) = (Rc::downgrade(self), Rc::downgrade(c), o.id.clone(), req.clone());
             btn.connect_clicked(move |_| {
                 if let (Some(h), Some(c)) = (w.upgrade(), cc.upgrade()) {
                     h.answer(&c, &rq, Some(oid.clone()));
                 }
             });
-            row.append(&btn);
+            let child = gtk::FlowBoxChild::new();
+            child.set_focusable(false);
+            child.set_child(Some(&btn));
+            row.append(&child);
         }
         b.append(&row);
         // The prompt sits between the log and the reply box.
