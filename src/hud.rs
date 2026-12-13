@@ -159,11 +159,21 @@ impl Hud {
     }
 
     pub fn start(self: &Rc<Self>, prompt: String, harness: &str) {
+        self.start_in(prompt, harness, None);
+    }
+
+    /// Start a task in `cwd` (falls back to the agent workspace). A
+    /// "~/proj: ..." prefix on the prompt wins over both.
+    pub fn start_in(self: &Rc<Self>, prompt: String, harness: &str, cwd: Option<std::path::PathBuf>) {
         let Some(h) = self.cfg.harness.get(harness).cloned() else {
             notify(&self.cfg, "Flint", &format!("No harness named {harness}"));
             return;
         };
-        let cwd = self.cfg.agent_cwd();
+        let default = self.cfg.agent_cwd();
+        let (cwd, prompt) = match crate::search::split_dir_prefix(&prompt) {
+            Some((dir, rest)) => (dir, rest),
+            None => (cwd.filter(|d| d.is_dir()).unwrap_or_else(|| default.clone()), prompt),
+        };
         let (cmd, events) = agent::start(&h, &cwd, prompt.clone());
         let entry = Entry {
             id: history::now_ms(),
@@ -175,7 +185,12 @@ impl Hud {
         };
         history::append(&entry);
         self.history_changed();
-        let card = self.build_card(prompt, h.label().to_string(), cmd, entry);
+        let label = if cwd == default {
+            h.label().to_string()
+        } else {
+            format!("{} · {}", h.label(), crate::search::tilde(&cwd))
+        };
+        let card = self.build_card(prompt, label, cmd, entry);
         self.stack.append(&card.root);
         self.cards.borrow_mut().push(card.clone());
         self.window.present();
@@ -213,6 +228,9 @@ impl Hud {
         title.set_tooltip_text(Some(&prompt));
         let meta = gtk::Label::new(Some(&label));
         meta.add_css_class("card-meta");
+        // A long folder in the meta shouldn't push the buttons off the card.
+        meta.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        meta.set_max_width_chars(34);
         let expand_btn = gtk::Button::from_icon_name("view-fullscreen-symbolic");
         expand_btn.add_css_class("flat-icon");
         expand_btn.add_css_class("small-icon");

@@ -313,7 +313,10 @@ impl Searcher {
 
         let ask = |text: &str| Item {
             kind: Kind::Ask,
-            title: format!("Ask {}", req.harness_label),
+            title: match split_dir_prefix(text.trim_start_matches('>')) {
+                Some((dir, _)) => format!("Ask {} in {}", req.harness_label, tilde(&dir)),
+                None => format!("Ask {}", req.harness_label),
+            },
             subtitle: text.to_string(),
             icon: "starred-symbolic".into(),
             action: Action::Ask(text.to_string()),
@@ -324,6 +327,11 @@ impl Searcher {
 
         if let Some(rest) = q.strip_prefix('>') {
             return vec![Section { kind: Kind::Ask, items: vec![ask(rest.trim())] }];
+        }
+
+        // "~/proj: fix the tests" is a task for that folder, not a path search.
+        if split_dir_prefix(q).is_some() {
+            return vec![Section { kind: Kind::Ask, items: vec![ask(q)] }];
         }
 
         // Path mode: "/" or "~/" prefix lists that folder like shell completion,
@@ -467,6 +475,31 @@ pub fn tilde(p: &std::path::Path) -> String {
     }
 }
 
+/// Split "~/proj: fix the tests" into ("~/proj", "fix the tests"). The path
+/// ends at the first ':' followed by whitespace, so paths may contain spaces.
+pub fn parse_dir_prefix(q: &str) -> Option<(&str, &str)> {
+    let q = q.trim_start();
+    if !(q.starts_with('/') || q.starts_with('~')) {
+        return None;
+    }
+    let (i, _) = q
+        .char_indices()
+        .find(|&(i, c)| c == ':' && q[i + 1..].chars().next().is_none_or(char::is_whitespace))?;
+    let path = match q[..i].trim_end_matches('/') {
+        "" => "/",
+        p => p,
+    };
+    let rest = q[i + 1..].trim();
+    (!rest.is_empty()).then_some((path, rest))
+}
+
+/// `parse_dir_prefix`, but only when the path is an existing directory.
+pub fn split_dir_prefix(q: &str) -> Option<(PathBuf, String)> {
+    let (path, rest) = parse_dir_prefix(q)?;
+    let dir = expand(path);
+    dir.is_dir().then(|| (dir, rest.to_string()))
+}
+
 fn list_dir_prefix(q: &str) -> Vec<Item> {
     let full = expand(q);
     let (dir, prefix) = if q.ends_with('/') {
@@ -516,4 +549,33 @@ fn plocate(q: &str) -> Vec<Item> {
             file_item(&FileEntry { name, path }, 0)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_prefix() {
+        assert_eq!(parse_dir_prefix("~/Workspace/foo: fix it"), Some(("~/Workspace/foo", "fix it")));
+        assert_eq!(parse_dir_prefix("  /abs/path/:  run tests "), Some(("/abs/path", "run tests")));
+        assert_eq!(parse_dir_prefix("~/My Stuff: hi"), Some(("~/My Stuff", "hi")));
+        assert_eq!(parse_dir_prefix("/: list"), Some(("/", "list")));
+        assert_eq!(parse_dir_prefix("~: tidy home"), Some(("~", "tidy home")));
+        // A colon inside the path (no space after) is part of it.
+        assert_eq!(parse_dir_prefix("/a:b/c: go"), Some(("/a:b/c", "go")));
+        // Nothing to ask yet, or not a path.
+        assert_eq!(parse_dir_prefix("~/foo: "), None);
+        assert_eq!(parse_dir_prefix("~/foo"), None);
+        assert_eq!(parse_dir_prefix("note: buy milk"), None);
+        assert_eq!(parse_dir_prefix("fix ~/foo: now"), None);
+    }
+
+    #[test]
+    fn split_needs_existing_dir() {
+        let tmp = std::env::temp_dir();
+        let q = format!("{}: hello", tmp.display());
+        assert_eq!(split_dir_prefix(&q), Some((tmp.clone(), "hello".to_string())));
+        assert_eq!(split_dir_prefix("/definitely/not/here/xyz: hello"), None);
+    }
 }

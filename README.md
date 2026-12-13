@@ -10,6 +10,9 @@ A Raycast-style launcher for niri/Wayland that also runs throwaway agent tasks
 - `/` or `~/` prefix: whole-disk path search via `plocate`.
 - `Ctrl+Enter`: open the containing folder (files), or resume a recent task in a terminal.
 - `Ctrl+Y`: copy the path or command. `Ctrl+H`: cycle harness. `Esc`: clear, then close.
+- `Ctrl+K`: actions for the selected result (open with, open in terminal, ask the agent about a
+  file, run the agent in a folder, resume/re-run a task, copy...). `Esc` goes back.
+- `~/proj: fix the tests` (or `/abs/path: ...`) runs the task in that folder instead of the workspace.
 - HUD (top right): streams the agent's output. Reply in the box to follow up. `y`/`a`/`n` answer approval prompts.
   `Mod+Shift+Space` focuses the HUD. `Ctrl+T` opens the session in your terminal. `Esc` dismisses finished cards.
 
@@ -48,8 +51,8 @@ the stray one (`pkill -f 'flint daemon'`) puts systemd back in charge.
 
 `~/.config/flint/config.toml` (written on first run). Harnesses use ACP
 (Agent Client Protocol) for streaming, approvals and follow-ups, or `raw` for any
-one-shot CLI. Agent runs happen in `~/.local/share/flint/workspace` so they don't
-clutter your normal session lists. Cards show the elapsed time of the current
+one-shot CLI. Agent runs happen in `~/.local/share/flint/workspace` (unless you give a folder prefix) so
+they don't clutter your normal session lists. Cards show the elapsed time of the current
 turn; set `agent.auto_dismiss_secs` to clear finished cards after a while (not
 while you're hovering one, typing a reply, or the HUD has focus). History: `~/.local/state/flint/history.jsonl`.
 Agent stderr logs: `~/.local/state/flint/logs/`.
@@ -59,15 +62,16 @@ Agent stderr logs: `~/.local/state/flint/logs/`.
 With `[ui] theme = "noctalia"` (the default) Flint follows the Noctalia shell's
 palette and switches live when the theme changes; `theme = "default"` keeps the
 built-in colours. Noctalia only writes colours for templates you enable, so add
-Flint's as a user template, e.g. in `~/.config/noctalia/templates.toml`:
+Flint's as a user template in Noctalia's main config, `~/.config/noctalia/config.toml`
+(use absolute paths; `$XDG_STATE_HOME` is often unset):
 
 ```toml
 [theme.templates.user.flint]
 input_path = "/path/to/flint/contrib/noctalia/flint.json"
-output_path = "$XDG_STATE_HOME/flint/noctalia-colors.json"
+output_path = "/home/you/.local/state/flint/noctalia-colors.json"
 ```
 
-Then switch theme once (or re-apply templates) to render it. Until that file
+Noctalia renders it as soon as the config is saved. Until that file
 exists Flint uses its built-in colours. A Noctalia v4 `~/.config/noctalia/colors.json`
 is picked up as well. Status dots keep their meaning: amber needs you, green done,
 the theme's error colour failed. Add `"radius": 12` to the template to set the panel corner radius.

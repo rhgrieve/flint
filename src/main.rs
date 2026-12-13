@@ -11,7 +11,7 @@ mod theme;
 use config::Config;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use launcher::{Launcher, Mode};
+use launcher::{Cmd, Launcher, Mode};
 use search::{Action, Frecency, Item, Kind, Searcher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -161,6 +161,16 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
             activate(&item, mode, &harness, &h, &terminal);
         });
     }
+    {
+        let l = Rc::downgrade(&launcher);
+        let terminal = cfg.terminal.clone();
+        launcher.set_on_command(move |cmd| {
+            if let Some(l) = l.upgrade() {
+                l.hide();
+            }
+            run_command(cmd, &terminal);
+        });
+    }
 
     let l = Rc::downgrade(&launcher);
     glib::spawn_future_local(async move {
@@ -191,8 +201,11 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
     });
 }
 
+fn clipboard() -> gdk::Clipboard {
+    gdk::Display::default().unwrap().clipboard()
+}
+
 fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, terminal: &[String]) {
-    let clipboard = || gdk::Display::default().unwrap().clipboard();
     match (&item.action, mode) {
         (Action::App(id), Mode::Copy) => clipboard().set_text(id),
         (Action::App(id), _) => {
@@ -214,13 +227,47 @@ fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, terminal
         (Action::Ask(p), Mode::Copy) => clipboard().set_text(p),
         (Action::Ask(p), _) => hud.start(p.clone(), harness),
         (Action::Recent(e), Mode::Copy) => clipboard().set_text(&e.prompt),
-        // Ctrl+Enter on a past task resumes it in a terminal; Enter re-runs it.
-        (Action::Recent(e), Mode::Alt) => {
-            if !hud.resume_entry(e) {
-                hud.start(e.prompt.clone(), &e.harness);
+        // Ctrl+Enter on a past task resumes it in a terminal; Enter re-runs it
+        // in the folder it ran in.
+        (Action::Recent(e), Mode::Alt | Mode::Primary) => {
+            if mode == Mode::Primary || !hud.resume_entry(e) {
+                hud.start_in(e.prompt.clone(), &e.harness, Some(e.cwd.clone().into()));
             }
         }
-        (Action::Recent(e), Mode::Primary) => hud.start(e.prompt.clone(), &e.harness),
+    }
+}
+
+/// The non-item actions from the Ctrl+K menu.
+fn run_command(cmd: Cmd, terminal: &[String]) {
+    match cmd {
+        Cmd::Open(p) => open_path(&p, terminal),
+        Cmd::OpenWith(id, p) => match gio_unix::DesktopAppInfo::new(&id) {
+            Some(app) if open_with(app.upcast_ref(), &p, terminal) => {}
+            _ => eprintln!("flint: open {} with {id} failed", p.display()),
+        },
+        Cmd::OpenTerminal(dir) => hud::spawn_detached(&terminal_here(terminal, &dir)),
+        Cmd::Copy(text) => clipboard().set_text(&text),
+        // Handled inside the launcher.
+        Cmd::Activate(_) | Cmd::OpenWithMenu(_) | Cmd::Prefill(_) => {}
+    }
+}
+
+/// The configured terminal opened on `dir` with its default shell. The config
+/// ends in "-e" (a command follows when resuming), which must go here.
+fn terminal_here(terminal: &[String], dir: &std::path::Path) -> Vec<String> {
+    let cwd = dir.display().to_string();
+    let mut argv: Vec<String> = terminal.iter().map(|a| a.replace("{cwd}", &cwd)).collect();
+    if argv.len() > 1 && matches!(argv.last().map(String::as_str), Some("-e" | "-x" | "--" | "--command" | "--execute")) {
+        argv.pop();
+    }
+    argv
+}
+
+pub fn content_type(p: &std::path::Path) -> String {
+    if p.is_dir() {
+        "inode/directory".to_string()
+    } else {
+        gio::content_type_guess(Some(p), None::<&[u8]>).0.to_string()
     }
 }
 
@@ -228,37 +275,51 @@ fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, terminal
 /// runs terminal apps (micro, nvim, ...) with no terminal, so they exit at
 /// once; Flint starts those inside the configured terminal instead.
 fn open_path(p: &std::path::Path, terminal: &[String]) {
-    let ctype = if p.is_dir() {
-        "inode/directory".to_string()
-    } else {
-        gio::content_type_guess(Some(p), None::<&[u8]>).0.to_string()
-    };
-    if let Some(app) = gio::AppInfo::default_for_type(&ctype, false) {
-        let wants_terminal = app
-            .downcast_ref::<gio_unix::DesktopAppInfo>()
-            .map(|d| d.boolean("Terminal"))
-            .unwrap_or(false);
-        if wants_terminal {
-            if let Some(cmdline) = app.commandline() {
-                let cwd = if p.is_dir() { p.to_path_buf() } else { p.parent().map(|x| x.to_path_buf()).unwrap_or_default() };
-                let cwd = cwd.display().to_string();
-                let mut argv: Vec<String> = terminal.iter().map(|a| a.replace("{cwd}", &cwd)).collect();
-                argv.extend(
-                    cmdline
-                        .to_string_lossy()
-                        .split_whitespace()
-                        .filter(|t| !t.starts_with('%'))
-                        .map(String::from),
-                );
-                argv.push(p.display().to_string());
-                hud::spawn_detached(&argv);
-                return;
-            }
-        }
-        let ctx = gdk::Display::default().unwrap().app_launch_context();
-        if app.launch(&[gio::File::for_path(p)], Some(&ctx)).is_ok() {
+    if let Some(app) = gio::AppInfo::default_for_type(&content_type(p), false) {
+        if open_with(&app, p, terminal) {
             return;
         }
     }
     hud::spawn_detached(&["xdg-open".into(), p.display().to_string()]);
+}
+
+/// Launch `app` on `p`, inside the terminal if it's a terminal app.
+fn open_with(app: &gio::AppInfo, p: &std::path::Path, terminal: &[String]) -> bool {
+    let wants_terminal = app
+        .downcast_ref::<gio_unix::DesktopAppInfo>()
+        .map(|d| d.boolean("Terminal"))
+        .unwrap_or(false);
+    if wants_terminal {
+        if let Some(cmdline) = app.commandline() {
+            let cwd = if p.is_dir() { p.to_path_buf() } else { p.parent().map(|x| x.to_path_buf()).unwrap_or_default() };
+            let cwd = cwd.display().to_string();
+            let mut argv: Vec<String> = terminal.iter().map(|a| a.replace("{cwd}", &cwd)).collect();
+            argv.extend(
+                cmdline
+                    .to_string_lossy()
+                    .split_whitespace()
+                    .filter(|t| !t.starts_with('%'))
+                    .map(String::from),
+            );
+            argv.push(p.display().to_string());
+            hud::spawn_detached(&argv);
+            return true;
+        }
+    }
+    let ctx = gdk::Display::default().unwrap().app_launch_context();
+    app.launch(&[gio::File::for_path(p)], Some(&ctx)).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_here_drops_exec_flag() {
+        let dir = std::path::Path::new("/tmp/x y");
+        let t = |v: &[&str]| terminal_here(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), dir);
+        assert_eq!(t(&["ghostty", "--working-directory={cwd}", "-e"]), ["ghostty", "--working-directory=/tmp/x y"]);
+        assert_eq!(t(&["foot", "-D", "{cwd}"]), ["foot", "-D", "/tmp/x y"]);
+        assert_eq!(t(&["kitty", "--directory", "{cwd}", "--"]), ["kitty", "--directory", "/tmp/x y"]);
+    }
 }
