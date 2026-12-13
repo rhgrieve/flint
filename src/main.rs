@@ -89,6 +89,16 @@ fn run_daemon() -> anyhow::Result<()> {
         let Some(rx) = ipc_rx.borrow_mut().take() else { return };
         build(app, rx);
     });
+    // Stop running agents when the daemon is asked to quit (niri reload,
+    // logout, pkill). If it's killed outright, PDEATHSIG covers the agents.
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let app = app.clone();
+        glib_unix::unix_signal_add_local(sig, move || {
+            agent::kill_all();
+            app.quit();
+            glib::ControlFlow::Break
+        });
+    }
     let _hold = app.hold();
     app.run_with_args::<&str>(&[]);
     Ok(())

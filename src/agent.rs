@@ -29,6 +29,8 @@ pub enum Event {
     TurnEnd(String),
     /// Informational line that isn't a failure.
     Notice(String),
+    /// The agent process died on its own (message includes its last stderr lines).
+    Crashed(String),
     Error(String),
     Exited,
 }
@@ -62,29 +64,89 @@ pub fn start(h: &Harness, cwd: &Path, prompt: String) -> (Cmds, Events) {
     (ctx, erx)
 }
 
-fn log_file() -> std::fs::File {
+fn log_path() -> PathBuf {
     let dir = crate::config::state_dir().join("logs");
     let _ = std::fs::create_dir_all(&dir);
-    let p = dir.join(format!("{}.log", crate::history::now_ms()));
-    std::fs::File::create(p).unwrap_or_else(|_| std::fs::File::create("/dev/null").unwrap())
+    dir.join(format!("{}.log", crate::history::now_ms()))
 }
 
-fn spawn(argv: &[String], h: &Harness, cwd: &Path) -> anyhow::Result<Child> {
+/// Process groups of running agents, so the daemon can stop them on exit.
+static GROUPS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
+/// Stop every running agent (called when the daemon is shutting down).
+pub fn kill_all() {
+    for pgid in GROUPS.lock().unwrap().drain(..) {
+        unsafe {
+            libc::kill(-pgid, libc::SIGTERM);
+        }
+    }
+}
+
+fn forget(child: &Child) {
+    let pid = child.id() as i32;
+    GROUPS.lock().unwrap().retain(|p| *p != pid);
+}
+
+/// The last few error-looking lines of an agent's stderr log (agents also log
+/// plenty of debug noise there), followed by where the full log is.
+fn log_tail(p: &Path) -> String {
+    let text = std::fs::read_to_string(p).unwrap_or_default();
+    let errs: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            let l = l.to_lowercase();
+            ["error", "fatal", "panic", "exception", "not found", "denied", "failed"]
+                .iter()
+                .any(|k| l.contains(k))
+        })
+        .collect();
+    let mut out = errs[errs.len().saturating_sub(3)..].join("\n");
+    if !text.trim().is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("log: {}", crate::search::tilde(p)));
+    }
+    out
+}
+
+/// Stop whatever is left in an agent's process group (e.g. a child the
+/// adapter started before it died) and stop tracking it.
+fn reap_group(child: &Child) {
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGTERM);
+    }
+    forget(child);
+}
+
+fn spawn(argv: &[String], h: &Harness, cwd: &Path) -> anyhow::Result<(Child, PathBuf)> {
     let (bin, args) = argv.split_first().ok_or_else(|| anyhow::anyhow!("empty command"))?;
+    let log = log_path();
+    let stderr = std::fs::File::create(&log).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
     let mut c = Command::new(bin);
     c.args(args)
         .current_dir(cwd)
         .envs(&h.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(log_file())
+        .stderr(stderr)
         .process_group(0);
-    c.spawn().map_err(|e| anyhow::anyhow!("couldn't start `{bin}`: {e}"))
+    // Backstop if the daemon is killed outright: the agent gets SIGTERM.
+    unsafe {
+        c.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+    let child = c.spawn().map_err(|e| anyhow::anyhow!("couldn't start `{bin}`: {e}"))?;
+    GROUPS.lock().unwrap().push(child.id() as i32);
+    Ok((child, log))
 }
 
 fn kill_group(child: &mut Child) {
-    let pid = child.id() as i32;
-    let _ = Command::new("kill").args(["-TERM", &format!("-{pid}")]).status();
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGTERM);
+    }
     let _ = child.kill();
 }
 
@@ -123,7 +185,8 @@ fn run_acp(
     cmds: async_channel::Receiver<Cmd>,
     ev: async_channel::Sender<Event>,
 ) -> anyhow::Result<()> {
-    let mut child = spawn(&h.command, h, cwd)?;
+    let (mut child, log) = spawn(&h.command, h, cwd)?;
+    let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let child = Arc::new(Mutex::new(child));
@@ -180,7 +243,7 @@ fn run_acp(
 
     // Command pump.
     {
-        let (w, st, child) = (w.clone(), st.clone(), child.clone());
+        let (w, st, child, killed) = (w.clone(), st.clone(), child.clone(), killed.clone());
         std::thread::spawn(move || {
             while let Ok(c) = cmds.recv_blocking() {
                 match c {
@@ -210,6 +273,7 @@ fn run_acp(
                         }
                     }
                     Cmd::Kill => {
+                        killed.store(true, std::sync::atomic::Ordering::SeqCst);
                         kill_group(&mut child.lock().unwrap());
                         break;
                     }
@@ -314,7 +378,19 @@ fn run_acp(
             (None, None) => {}
         }
     }
-    let _ = child.lock().unwrap().wait();
+    let status = child.lock().unwrap().wait();
+    reap_group(&child.lock().unwrap());
+    if !killed.load(std::sync::atomic::Ordering::SeqCst) {
+        // The agent went away on its own: say how, with its last stderr lines.
+        let how = match status {
+            Ok(s) if s.success() => "agent process exited".to_string(),
+            Ok(s) => format!("agent process exited ({s})"),
+            Err(e) => format!("agent process lost: {e}"),
+        };
+        let tail = log_tail(&log);
+        let msg = if tail.is_empty() { how } else { format!("{how}\n{tail}") };
+        let _ = ev.send_blocking(Event::Crashed(msg));
+    }
     let _ = ev.send_blocking(Event::Exited);
     Ok(())
 }
@@ -366,7 +442,7 @@ fn run_raw(
     let stream_json = h.format.as_deref() == Some("claude-stream-json");
 
     let run_one = |argv: Vec<String>| -> anyhow::Result<()> {
-        let mut child = spawn(&argv, h, cwd)?;
+        let (mut child, log) = spawn(&argv, h, cwd)?;
         drop(child.stdin.take());
         let stdout = child.stdout.take().unwrap();
         *current.lock().unwrap() = Some(child);
@@ -388,17 +464,23 @@ fn run_raw(
                 let _ = ev.send_blocking(e);
             }
         }
-        let status = current.lock().unwrap().take().map(|mut c| c.wait());
+        let status = current.lock().unwrap().take().map(|mut c| {
+            let st = c.wait();
+            reap_group(&c);
+            st
+        });
         if !got_result {
             match status {
                 Some(Ok(s)) if s.success() => {
                     let _ = ev.send_blocking(Event::TurnEnd("end_turn".into()));
                 }
                 Some(Ok(s)) => {
-                    let _ = ev.send_blocking(Event::Error(format!("exited with {s}")));
+                    let tail = log_tail(&log);
+                    let msg = if tail.is_empty() { format!("exited ({s})") } else { format!("exited ({s})\n{tail}") };
+                    let _ = ev.send_blocking(Event::Crashed(msg));
                 }
                 _ => {
-                    let _ = ev.send_blocking(Event::Error("stopped".into()));
+                    let _ = ev.send_blocking(Event::TurnEnd("cancelled".into()));
                 }
             }
         }

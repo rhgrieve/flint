@@ -18,6 +18,8 @@ enum State {
     NeedsYou,
     Done,
     Failed,
+    /// Cancelled by you (Ctrl+C); the session can still take follow-ups.
+    Stopped,
 }
 
 struct Pending {
@@ -216,9 +218,11 @@ impl Hud {
         meta.add_css_class("card-meta");
         let expand_btn = gtk::Button::from_icon_name("view-fullscreen-symbolic");
         expand_btn.add_css_class("flat-icon");
+        expand_btn.add_css_class("small-icon");
         expand_btn.set_tooltip_text(Some("Expand (ctrl+e)"));
         let term = gtk::Button::from_icon_name("utilities-terminal-symbolic");
         term.add_css_class("flat-icon");
+        term.add_css_class("small-icon");
         term.set_tooltip_text(Some("Open in terminal (ctrl+t)"));
         let close = gtk::Button::from_icon_name("window-close-symbolic");
         close.add_css_class("flat-icon");
@@ -226,9 +230,12 @@ impl Hud {
         head.append(&dot);
         head.append(&title);
         head.append(&meta);
-        head.append(&expand_btn);
-        head.append(&term);
-        head.append(&close);
+        // Icons sit closer together than the title and meta do.
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        tools.append(&expand_btn);
+        tools.append(&term);
+        tools.append(&close);
+        head.append(&tools);
 
         let log = gtk::Box::new(gtk::Orientation::Vertical, 4);
         log.add_css_class("log");
@@ -244,7 +251,7 @@ impl Hud {
             .placeholder_text("Reply or follow up")
             .css_classes(["reply"])
             .build();
-        let foot = gtk::Label::new(Some("mod+shift+space focus · ctrl+e expand · ctrl+t terminal · esc dismiss"));
+        let foot = gtk::Label::new(Some("mod+shift+space focus · ctrl+c stop · ctrl+e expand · ctrl+t terminal · esc dismiss"));
         foot.add_css_class("card-foot");
         foot.set_xalign(0.0);
 
@@ -361,13 +368,23 @@ impl Hud {
                 c.set_state(State::NeedsYou);
                 notify(&self.cfg, "Flint needs your OK", &c.title);
             }
+            Event::TurnEnd(reason) if reason == "cancelled" => {
+                *c.text.borrow_mut() = None;
+                // Any approval still showing is moot now.
+                for p in c.perms.borrow_mut().drain(..) {
+                    c.root.remove(&p.widget);
+                }
+                c.push_label("stopped", "card-meta");
+                c.set_state(State::Stopped);
+                self.record_status(c, "stopped");
+            }
             Event::TurnEnd(reason) => {
                 if c.state.get() != State::Failed {
                     c.set_state(State::Done);
                 }
                 *c.text.borrow_mut() = None;
                 if reason != "end_turn" && reason != "success" {
-                    c.push_label(&format!("stopped: {reason}"), "card-meta");
+                    c.push_label(&format!("ended: {reason}"), "card-meta");
                 }
                 self.record_status(c, "done");
                 notify(&self.cfg, "Flint task finished", &c.title);
@@ -392,6 +409,16 @@ impl Hud {
                 c.push_label(&e, "error");
                 c.set_state(State::Failed);
                 self.record_status(c, "failed");
+            }
+            Event::Crashed(msg) => {
+                *c.text.borrow_mut() = None;
+                for p in c.perms.borrow_mut().drain(..) {
+                    c.root.remove(&p.widget);
+                }
+                c.push_label(&msg, "error");
+                c.set_state(State::Failed);
+                self.record_status(c, "failed");
+                notify(&self.cfg, "Flint task failed", &c.title);
             }
             Event::Exited => {
                 if matches!(c.state.get(), State::Running | State::NeedsYou) {
@@ -513,7 +540,8 @@ impl Hud {
         });
     }
 
-    fn open_terminal(&self, c: &Card) {
+    /// Hand the task to a terminal: the card goes away, the terminal takes over.
+    fn open_terminal(self: &Rc<Self>, c: &Rc<Card>) {
         let e = c.entry.borrow();
         let Some(h) = self.cfg.harness.get(&e.harness) else { return };
         let Some(sid) = e.session.clone() else {
@@ -523,8 +551,11 @@ impl Hud {
         let cwd = std::path::PathBuf::from(&e.cwd);
         match agent::terminal_argv(&self.cfg.terminal, h, &sid, &cwd) {
             Some(argv) => {
-                // Stop our copy first so two processes don't drive one session.
-                let _ = c.cmd.send_blocking(Cmd::Kill);
+                drop(e);
+                // dismiss() stops our copy first, so two processes don't
+                // drive one session.
+                self.dismiss(c);
+                self.unfocus();
                 spawn_detached(&argv);
             }
             None => notify(&self.cfg, "Flint", "This harness has no terminal_resume command"),
@@ -583,7 +614,7 @@ impl Hud {
             gdk::Key::Escape => {
                 if self.focused.get() && !c.reply.text().is_empty() {
                     c.reply.set_text("");
-                } else if matches!(c.state.get(), State::Done | State::Failed) {
+                } else if matches!(c.state.get(), State::Done | State::Failed | State::Stopped) {
                     self.dismiss(&c);
                 } else {
                     self.unfocus();
@@ -621,13 +652,14 @@ impl Hud {
 impl Card {
     fn set_state(&self, s: State) {
         self.state.set(s);
-        for k in ["needs-you", "done", "failed"] {
+        for k in ["needs-you", "done", "failed", "stopped"] {
             self.dot.remove_css_class(k);
         }
         match s {
             State::NeedsYou => self.dot.add_css_class("needs-you"),
             State::Done => self.dot.add_css_class("done"),
             State::Failed => self.dot.add_css_class("failed"),
+            State::Stopped => self.dot.add_css_class("stopped"),
             State::Running => {}
         }
         self.update_meta();
@@ -646,6 +678,7 @@ impl Card {
             State::NeedsYou => "needs you".into(),
             State::Done => "done".into(),
             State::Failed => "failed".into(),
+            State::Stopped => "stopped".into(),
         };
         self.meta.set_text(&format!("{harness} · {state}"));
     }

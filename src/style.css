@@ -105,6 +105,7 @@ list.results row.selected-row {
 .dot.needs-you { background: #fbbf24; }
 .dot.done { background: #34d399; }
 .dot.failed { background: #f87171; }
+.dot.stopped { background: #a1a1aa; }
 
 .log {
   padding: 2px 12px 8px 12px;
@@ -176,7 +177,7 @@ list.results row.selected-row {
 button.flat-icon {
   min-height: 20px;
   min-width: 20px;
-  padding: 0 4px;
+  padding: 0 3px;
   background: transparent;
   border: none;
   box-shadow: none;
@@ -184,6 +185,11 @@ button.flat-icon {
 }
 button.flat-icon:hover {
   color: #fff;
+}
+/* The expand and terminal glyphs fill their box; the × doesn't. Shrink them
+   so all three read as the same size. */
+button.flat-icon.small-icon {
+  -gtk-icon-size: 12px;
 }
 
 /* Short output shouldn't reserve room for a scrollbar's minimum length. */
