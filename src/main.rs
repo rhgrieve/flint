@@ -4,6 +4,7 @@ mod history;
 mod hud;
 mod ipc;
 mod launcher;
+mod md;
 mod search;
 
 use config::Config;

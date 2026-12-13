@@ -84,7 +84,7 @@ impl Launcher {
         let div2 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         div2.add_css_class("divider");
         let footer = gtk::Label::new(Some(
-            "↵ open   ⇥ ask agent   ctrl+↵ folder / terminal   ctrl+y copy   ctrl+h harness   esc close",
+            "↵ open   ⇥ ask agent / complete path   ctrl+↵ folder / terminal   ctrl+y copy   ctrl+h harness   esc close",
         ));
         footer.add_css_class("footer");
         footer.set_xalign(0.0);
@@ -308,6 +308,24 @@ impl Launcher {
         self.fire(it, Mode::Primary);
     }
 
+    /// In path mode, Tab completes to the selected file or folder.
+    fn complete_path(&self) -> bool {
+        let text = self.entry.text();
+        if !(text.starts_with('/') || text.starts_with("~/")) {
+            return false;
+        }
+        let Some(it) = self.selected_item() else { return true };
+        if let crate::search::Action::Open(p) = &it.action {
+            let mut s = if text.starts_with('~') { crate::search::tilde(p) } else { p.display().to_string() };
+            if p.is_dir() {
+                s.push('/');
+            }
+            self.entry.set_text(&s);
+            self.entry.set_position(-1);
+        }
+        true
+    }
+
     fn on_key(&self, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         match key {
@@ -322,7 +340,11 @@ impl Launcher {
             gdk::Key::Up => self.move_sel(-1),
             gdk::Key::n | gdk::Key::j if ctrl => self.move_sel(1),
             gdk::Key::p | gdk::Key::k if ctrl => self.move_sel(-1),
-            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => self.ask_now(),
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
+                if !self.complete_path() {
+                    self.ask_now();
+                }
+            }
             gdk::Key::Return | gdk::Key::KP_Enter => {
                 self.activate(if ctrl { Mode::Alt } else { Mode::Primary })
             }

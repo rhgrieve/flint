@@ -315,21 +315,13 @@ impl Searcher {
             return vec![Section { kind: Kind::Ask, items: vec![ask(rest.trim())] }];
         }
 
-        // Path mode: "/" or "~/" prefix searches the whole disk via plocate.
+        // Path mode: "/" or "~/" prefix lists that folder like shell completion,
+        // falling back to plocate when nothing in the folder matches.
         if q.starts_with('/') || q.starts_with("~/") {
-            let needle = expand(q).display().to_string();
-            let files: Vec<Item> = std::process::Command::new("plocate")
-                .args(["-i", "-l", "40", "--", &needle])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(String::from).collect::<Vec<_>>())
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| {
-                    let path = PathBuf::from(&p);
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(p.clone());
-                    file_item(&FileEntry { name, path }, 0)
-                })
-                .collect();
+            let mut files = list_dir_prefix(q);
+            if files.is_empty() {
+                files = plocate(q);
+            }
             let mut out = vec![];
             if !files.is_empty() {
                 out.push(Section { kind: Kind::File, items: files });
@@ -350,7 +342,25 @@ impl Searcher {
             let mut v: Vec<Item> = items
                 .iter()
                 .filter_map(|it| {
-                    let s = pat.score(Utf32Str::new(&it.haystack, &mut buf), m)?;
+                    // Title matches beat keyword/description matches.
+                    let ql = q.to_lowercase();
+                    let hay = it.haystack.to_lowercase();
+                    let s = if kind == Kind::Recent {
+                        // Prompts are long sentences: only whole-word substrings count.
+                        if !ql.split_whitespace().all(|w| hay.contains(w)) {
+                            return None;
+                        }
+                        pat.score(Utf32Str::new(&it.haystack, &mut buf), m)?
+                    } else {
+                        match pat.score(Utf32Str::new(&it.title, &mut buf), m) {
+                            Some(t) => t + 40,
+                            None => {
+                                let h = pat.score(Utf32Str::new(&it.haystack, &mut buf), m)?;
+                                // An exact keyword hit ("wifi" -> Control center) counts fully.
+                                if hay.contains(&ql) { h + 40 } else { h / 2 }
+                            }
+                        }
+                    };
                     let boost = (frec.weight(&it.key) * 15.0).min(120.0) as u32;
                     let mut it = it.clone();
                     it.score = s + boost;
@@ -358,6 +368,7 @@ impl Searcher {
                 })
                 .collect();
             v.sort_by(|a, b| b.score.cmp(&a.score));
+            drop_weak(&mut v);
             v.truncate(kind.cap());
             v
         };
@@ -391,6 +402,7 @@ impl Searcher {
                 .collect()
         };
         files.sort_by(|a, b| b.score.cmp(&a.score));
+        drop_weak(&mut files);
         files.truncate(Kind::File.cap());
 
         let mut sections: Vec<Section> = [
@@ -425,4 +437,72 @@ impl Searcher {
         }
         sections
     }
+}
+
+/// Drop fuzzy matches far weaker than the best one in their group
+/// ("wifi" shouldn't list windowFilter.ts next to wifi_status.jpg).
+fn drop_weak(v: &mut Vec<Item>) {
+    if let Some(top) = v.first().map(|i| i.score) {
+        v.retain(|i| i.score * 2 >= top);
+    }
+}
+
+/// Show a path the way the user typed it (~ for home).
+pub fn tilde(p: &std::path::Path) -> String {
+    let home = dirs::home_dir().unwrap_or_default();
+    match p.strip_prefix(&home) {
+        Ok(rel) => format!("~/{}", rel.display()),
+        Err(_) => p.display().to_string(),
+    }
+}
+
+fn list_dir_prefix(q: &str) -> Vec<Item> {
+    let full = expand(q);
+    let (dir, prefix) = if q.ends_with('/') {
+        (full.clone(), String::new())
+    } else {
+        (
+            full.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+            full.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default(),
+        )
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
+    let mut v: Vec<(bool, String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') && !prefix.starts_with('.') {
+                return None;
+            }
+            if !name.to_lowercase().starts_with(&prefix) {
+                return None;
+            }
+            let path = e.path();
+            Some((!path.is_dir(), name.to_lowercase(), path))
+        })
+        .collect();
+    v.sort();
+    v.into_iter()
+        .take(40)
+        .map(|(_, _, path)| {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            file_item(&FileEntry { name, path }, 0)
+        })
+        .collect()
+}
+
+fn plocate(q: &str) -> Vec<Item> {
+    let needle = expand(q).display().to_string();
+    std::process::Command::new("plocate")
+        .args(["-i", "-l", "40", "--", &needle])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(String::from).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let path = PathBuf::from(&p);
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(p.clone());
+            file_item(&FileEntry { name, path }, 0)
+        })
+        .collect()
 }

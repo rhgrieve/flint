@@ -41,6 +41,10 @@ struct Card {
     cmd: agent::Cmds,
     entry: RefCell<Entry>,
     title: String,
+    expanded: Cell<bool>,
+    /// Set once the user toggles size by hand, so auto-expand leaves it alone.
+    manual_size: Cell<bool>,
+    expand_btn: gtk::Button,
 }
 
 pub struct Hud {
@@ -49,6 +53,9 @@ pub struct Hud {
     cards: RefCell<Vec<Rc<Card>>>,
     cfg: Config,
     focused: Cell<bool>,
+    /// (width, max output height) for normal and expanded cards.
+    sizes: [(i32, i32); 2],
+    relayout_pending: Cell<bool>,
     /// Called when the run history changes (so the launcher can show it).
     on_history: RefCell<Option<Box<dyn Fn()>>>,
 }
@@ -94,8 +101,19 @@ impl Hud {
         window.set_margin(Edge::Right, cfg.ui.hud_margin_right);
 
         let stack = gtk::Box::new(gtk::Orientation::Vertical, 10);
-        stack.set_size_request(400, -1);
         window.set_child(Some(&stack));
+
+        let screen_h = gdk::Display::default()
+            .and_then(|d| d.monitors().item(0))
+            .and_downcast::<gdk::Monitor>()
+            .map(|m| m.geometry().height())
+            .unwrap_or(1080);
+        let (normal_h, wide_h) = if cfg.ui.hud_max_height > 0 {
+            (cfg.ui.hud_max_height, cfg.ui.hud_max_height.max(screen_h * 8 / 10))
+        } else {
+            (screen_h * 45 / 100, screen_h * 80 / 100 - cfg.ui.hud_margin_top)
+        };
+        let sizes = [(cfg.ui.hud_width, normal_h), (cfg.ui.hud_expanded_width, wide_h)];
 
         let this = Rc::new(Self {
             window,
@@ -103,6 +121,8 @@ impl Hud {
             cards: RefCell::new(vec![]),
             cfg,
             focused: Cell::new(false),
+            sizes,
+            relayout_pending: Cell::new(false),
             on_history: RefCell::new(None),
         });
 
@@ -160,6 +180,7 @@ impl Hud {
         self.stack.append(&card.root);
         self.cards.borrow_mut().push(card.clone());
         self.window.present();
+        self.relayout();
         // Don't keep focus: the user keeps working while it runs.
         self.unfocus();
 
@@ -193,6 +214,9 @@ impl Hud {
         title.set_tooltip_text(Some(&prompt));
         let meta = gtk::Label::new(Some(&label));
         meta.add_css_class("card-meta");
+        let expand_btn = gtk::Button::from_icon_name("view-fullscreen-symbolic");
+        expand_btn.add_css_class("flat-icon");
+        expand_btn.set_tooltip_text(Some("Expand (ctrl+e)"));
         let term = gtk::Button::from_icon_name("utilities-terminal-symbolic");
         term.add_css_class("flat-icon");
         term.set_tooltip_text(Some("Open in terminal (ctrl+t)"));
@@ -202,6 +226,7 @@ impl Hud {
         head.append(&dot);
         head.append(&title);
         head.append(&meta);
+        head.append(&expand_btn);
         head.append(&term);
         head.append(&close);
 
@@ -209,7 +234,7 @@ impl Hud {
         log.add_css_class("log");
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .max_content_height(340)
+            .max_content_height(self.sizes[0].1)
             .propagate_natural_height(true)
             .child(&log)
             .build();
@@ -218,7 +243,7 @@ impl Hud {
             .placeholder_text("Reply or follow up")
             .css_classes(["reply"])
             .build();
-        let foot = gtk::Label::new(Some("mod+shift+space focus · ctrl+t terminal · esc dismiss"));
+        let foot = gtk::Label::new(Some("mod+shift+space focus · ctrl+e expand · ctrl+t terminal · esc dismiss"));
         foot.add_css_class("card-foot");
         foot.set_xalign(0.0);
 
@@ -242,13 +267,24 @@ impl Hud {
             cmd,
             entry: RefCell::new(entry),
             title: title_text,
+            expanded: Cell::new(false),
+            manual_size: Cell::new(false),
+            expand_btn,
         });
+        card.root.set_size_request(self.sizes[0].0, -1);
         card.update_meta();
 
         let (w, c) = (Rc::downgrade(self), Rc::downgrade(&card));
         close.connect_clicked(move |_| {
             if let (Some(h), Some(c)) = (w.upgrade(), c.upgrade()) {
                 h.dismiss(&c);
+            }
+        });
+        let (w, c) = (Rc::downgrade(self), Rc::downgrade(&card));
+        card.expand_btn.connect_clicked(move |_| {
+            if let (Some(h), Some(c)) = (w.upgrade(), c.upgrade()) {
+                c.manual_size.set(true);
+                h.set_expanded(&c, !c.expanded.get());
             }
         });
         let (w, c) = (Rc::downgrade(self), Rc::downgrade(&card));
@@ -266,6 +302,7 @@ impl Hud {
             let (Some(h), Some(c)) = (w.upgrade(), c.upgrade()) else { return };
             e.set_text("");
             c.push_label(&format!("› {text}"), "user-msg");
+            h.relayout();
             *c.text.borrow_mut() = None;
             c.set_state(State::Running);
             c.started.set(Instant::now());
@@ -282,7 +319,12 @@ impl Hud {
                 e.session = Some(s);
                 history::append(&e);
             }
-            Event::Text(t) => c.append_text(&t),
+            Event::Text(t) => {
+                let table = c.append_text(&t);
+                if table && self.cfg.ui.hud_auto_expand && !c.manual_size.get() && !c.expanded.get() {
+                    self.set_expanded(c, true);
+                }
+            }
             Event::Thought(t) => {
                 if !t.trim().is_empty() && c.text.borrow().is_none() {
                     // Only show a short hint of thinking, not the full stream.
@@ -354,6 +396,7 @@ impl Hud {
                 }
             }
         }
+        self.relayout();
         c.scroll_to_end();
     }
 
@@ -397,7 +440,7 @@ impl Hud {
         c.perms.borrow_mut().push(Pending { req, options, widget: b });
     }
 
-    fn answer(&self, c: &Card, req: &Value, option: Option<String>) {
+    fn answer(self: &Rc<Self>, c: &Card, req: &Value, option: Option<String>) {
         let mut perms = c.perms.borrow_mut();
         if let Some(pos) = perms.iter().position(|p| &p.req == req) {
             let p = perms.remove(pos);
@@ -413,13 +456,25 @@ impl Hud {
         let empty = perms.is_empty();
         drop(perms);
         let _ = c.cmd.send_blocking(Cmd::Permission { req: req.clone(), option });
+        self.relayout();
         if empty {
             c.set_state(State::Running);
             self.unfocus();
         }
     }
 
-    fn dismiss(&self, c: &Rc<Card>) {
+    fn set_expanded(self: &Rc<Self>, c: &Card, on: bool) {
+        c.expanded.set(on);
+        let (w, h) = self.sizes[on as usize];
+        c.root.set_size_request(w, -1);
+        c.scroller.set_max_content_height(h);
+        c.expand_btn.set_icon_name(if on { "view-restore-symbolic" } else { "view-fullscreen-symbolic" });
+        c.expand_btn.set_tooltip_text(Some(if on { "Shrink (ctrl+e)" } else { "Expand (ctrl+e)" }));
+        self.relayout();
+        c.scroll_to_end();
+    }
+
+    fn dismiss(self: &Rc<Self>, c: &Rc<Card>) {
         if matches!(c.state.get(), State::Running | State::NeedsYou) {
             self.record_status(c, "stopped");
         }
@@ -427,11 +482,28 @@ impl Hud {
         self.stack.remove(&c.root);
         self.cards.borrow_mut().retain(|x| !Rc::ptr_eq(x, c));
         self.unfocus();
-        // Remap so the layer surface shrinks to the remaining cards.
-        self.window.set_visible(false);
-        if !self.cards.borrow().is_empty() {
-            self.window.present();
+        if self.cards.borrow().is_empty() {
+            self.window.set_visible(false);
+        } else {
+            self.relayout();
         }
+    }
+
+    /// A GTK window keeps its size once mapped. Size the layer surface to
+    /// the cards' natural size so it grows with streamed output and shrinks
+    /// when cards collapse or go away.
+    fn relayout(self: &Rc<Self>) {
+        if self.relayout_pending.replace(true) {
+            return;
+        }
+        let w = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(h) = w.upgrade() else { return };
+            h.relayout_pending.set(false);
+            let (_, width, _, _) = h.stack.measure(gtk::Orientation::Horizontal, -1);
+            let (_, height, _, _) = h.stack.measure(gtk::Orientation::Vertical, width);
+            h.window.set_default_size(width, height);
+        });
     }
 
     fn open_terminal(&self, c: &Card) {
@@ -511,6 +583,10 @@ impl Hud {
                 }
             }
             gdk::Key::t if ctrl => self.open_terminal(&c),
+            gdk::Key::e if ctrl => {
+                c.manual_size.set(true);
+                self.set_expanded(&c, !c.expanded.get());
+            }
             gdk::Key::c if ctrl && c.reply.text().is_empty() => {
                 let _ = c.cmd.send_blocking(Cmd::Cancel);
             }
@@ -573,13 +649,15 @@ impl Card {
         l.set_xalign(0.0);
         l.set_wrap(true);
         l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        l.set_max_width_chars(48);
+        // Small natural width: the card's width decides where text wraps.
+        l.set_max_width_chars(20);
         l.set_selectable(false);
         self.log.append(&l);
         l
     }
 
-    fn append_text(&self, chunk: &str) {
+    /// Appends streamed text; returns true if the message contains a table.
+    fn append_text(&self, chunk: &str) -> bool {
         let mut cur = self.text.borrow_mut();
         if cur.is_none() {
             // Replace a "thinking…" placeholder if it's the last line.
@@ -593,7 +671,14 @@ impl Card {
         }
         let (l, s) = cur.as_mut().unwrap();
         s.push_str(chunk);
-        l.set_text(s.trim_end());
+        let src = s.trim_end();
+        let markup = crate::md::to_pango(src);
+        if gtk::pango::parse_markup(&markup, '\0').is_ok() {
+            l.set_markup(&markup);
+        } else {
+            l.set_text(src);
+        }
+        crate::md::has_table(src)
     }
 
     fn scroll_to_end(&self) {

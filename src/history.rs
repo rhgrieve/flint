@@ -36,6 +36,9 @@ pub fn load() -> Vec<Entry> {
     }
     let mut v: Vec<Entry> = by_id.into_values().collect();
     v.sort_by(|a, b| b.id.cmp(&a.id));
+    // The same prompt run twice shows once (newest run wins).
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|e| seen.insert(e.prompt.trim().to_lowercase()));
     v.truncate(200);
     v
 }

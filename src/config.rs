@@ -17,6 +17,10 @@ notify = true                            # desktop notification when a task need
 launcher_margin_top = 220
 hud_margin_top = 52
 hud_margin_right = 12
+hud_width = 520                          # card width; ctrl+e toggles the expanded width
+hud_expanded_width = 900
+hud_max_height = 0                       # output area height in px; 0 = 45% of the screen (80% expanded)
+hud_auto_expand = true                   # expand automatically when the agent prints a table
 
 # The terminal used for "open in terminal". {cwd} is replaced.
 terminal = ["ghostty", "--working-directory={cwd}", "-e"]
@@ -103,11 +107,23 @@ pub struct UiConfig {
     pub launcher_margin_top: i32,
     pub hud_margin_top: i32,
     pub hud_margin_right: i32,
+    pub hud_width: i32,
+    pub hud_expanded_width: i32,
+    pub hud_max_height: i32,
+    pub hud_auto_expand: bool,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        Self { launcher_margin_top: 220, hud_margin_top: 52, hud_margin_right: 12 }
+        Self {
+            launcher_margin_top: 220,
+            hud_margin_top: 52,
+            hud_margin_right: 12,
+            hud_width: 520,
+            hud_expanded_width: 900,
+            hud_max_height: 0,
+            hud_auto_expand: true,
+        }
     }
 }
 
