@@ -51,10 +51,9 @@ terminal_resume = ["opencode", "--session", "{session}"]
 
 [harness.codex]
 label = "Codex"
-# codex-acp lags behind Codex's model list, so run the CLI directly.
-# One-shot: no approvals or follow-ups in the HUD.
-kind = "raw"
-command = ["codex", "exec", "--skip-git-repo-check", "{prompt}"]
+kind = "acp"
+command = ["npx", "-y", "@agentclientprotocol/codex-acp"]
+terminal_resume = ["codex", "resume", "{session}"]
 
 [harness.claude-print]
 label = "claude -p"
