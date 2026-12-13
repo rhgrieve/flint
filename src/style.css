@@ -185,3 +185,11 @@ button.flat-icon {
 button.flat-icon:hover {
   color: #fff;
 }
+
+/* Short output shouldn't reserve room for a scrollbar's minimum length. */
+.log-scroll scrollbar,
+.log-scroll scrollbar slider,
+.log-scroll scrollbar range,
+.log-scroll scrollbar trough {
+  min-height: 0;
+}

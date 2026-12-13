@@ -15,7 +15,7 @@ use search::{Action, Frecency, Item, Kind, Searcher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-const USAGE: &str = "usage: flint [daemon | toggle | show [query] | hide | focus-hud | ask <prompt>]";
+const USAGE: &str = "usage: flint [daemon | toggle | show [query] | hide | focus-hud | ask [--harness NAME] <prompt>]";
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,7 +23,14 @@ fn main() -> anyhow::Result<()> {
         None | Some("daemon") => run_daemon(),
         Some("show") if args.len() > 1 => ipc::send(&["show".into(), args[1..].join(" ")]),
         Some(c @ ("toggle" | "show" | "hide" | "focus-hud")) => ipc::send(&[c.to_string()]),
-        Some("ask") if args.len() > 1 => ipc::send(&["ask".into(), args[1..].join(" ")]),
+        Some("ask") if args.len() > 1 => {
+            // flint ask [--harness NAME] <prompt>
+            let (harness, rest) = match args.get(1).map(String::as_str) {
+                Some("--harness" | "-H") if args.len() > 3 => (args[2].clone(), &args[3..]),
+                _ => (String::new(), &args[1..]),
+            };
+            ipc::send(&["ask".into(), rest.join(" "), harness])
+        }
         _ => {
             eprintln!("{USAGE}");
             std::process::exit(2)
@@ -162,7 +169,8 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
                 Some("focus-hud") => h.focus(),
                 Some("ask") => {
                     if let Some(p) = args.get(1) {
-                        h.start(p.clone(), &l.harness());
+                        let harness = args.get(2).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| l.harness());
+                        h.start(p.clone(), &harness);
                     }
                 }
                 _ => {}

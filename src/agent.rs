@@ -27,6 +27,8 @@ pub enum Event {
     ToolUpdate { id: String, title: Option<String>, status: Option<String> },
     Permission { req: Value, title: String, options: Vec<PermOption> },
     TurnEnd(String),
+    /// Informational line that isn't a failure.
+    Notice(String),
     Error(String),
     Exited,
 }
@@ -92,6 +94,7 @@ fn kill_group(child: &mut Child) {
 enum Pending {
     Init,
     NewSession,
+    SetMode,
     Prompt,
 }
 
@@ -99,6 +102,8 @@ struct AcpState {
     next_id: u64,
     pending: HashMap<u64, Pending>,
     session: Option<String>,
+    /// Session created but its mode not yet applied; prompts wait.
+    pending_session: Option<String>,
     queued: Vec<String>,
 }
 
@@ -127,6 +132,7 @@ fn run_acp(
         next_id: 1,
         pending: HashMap::new(),
         session: None,
+        pending_session: None,
         queued: vec![prompt],
     }));
 
@@ -139,6 +145,25 @@ fn run_acp(
             id
         };
         w.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+    };
+
+    // Mark the session ready and send any prompts that were waiting for it.
+    let flush = |st: &Mutex<AcpState>, w: &Writer, sid: String| {
+        let queued = {
+            let mut s = st.lock().unwrap();
+            s.session = Some(sid.clone());
+            s.pending_session = None;
+            std::mem::take(&mut s.queued)
+        };
+        for text in queued {
+            request(
+                st,
+                w,
+                Pending::Prompt,
+                "session/prompt",
+                json!({"sessionId": sid, "prompt": [{"type":"text","text":text}]}),
+            );
+        }
     };
 
     request(
@@ -236,6 +261,13 @@ fn run_acp(
                 if let Some(err) = msg.get("error") {
                     let m = err["message"].as_str().unwrap_or("agent error").to_string();
                     let detail = err.get("data").map(|d| format!(" ({d})")).unwrap_or_default();
+                    if matches!(kind, Some(Pending::SetMode)) {
+                        // Not fatal: report it and run in the agent's default mode.
+                        let _ = ev.send_blocking(Event::Notice(format!("couldn't set mode: {m}")));
+                        let sid = st.lock().unwrap().pending_session.clone().unwrap_or_default();
+                        flush(&st, &w, sid);
+                        continue;
+                    }
                     let _ = ev.send_blocking(Event::Error(format!("{m}{detail}")));
                     if matches!(kind, Some(Pending::Init) | Some(Pending::NewSession)) {
                         kill_group(&mut child.lock().unwrap());
@@ -254,20 +286,23 @@ fn run_acp(
                     Some(Pending::NewSession) => {
                         let sid = res["sessionId"].as_str().unwrap_or("").to_string();
                         let _ = ev.send_blocking(Event::Session(sid.clone()));
-                        let queued = {
-                            let mut s = st.lock().unwrap();
-                            s.session = Some(sid.clone());
-                            std::mem::take(&mut s.queued)
-                        };
-                        for text in queued {
-                            request(
-                                &st,
-                                &w,
-                                Pending::Prompt,
-                                "session/prompt",
-                                json!({"sessionId": sid, "prompt": [{"type":"text","text":text}]}),
-                            );
+                        match &h.mode {
+                            Some(mode) => {
+                                st.lock().unwrap().pending_session = Some(sid.clone());
+                                request(
+                                    &st,
+                                    &w,
+                                    Pending::SetMode,
+                                    "session/set_mode",
+                                    json!({"sessionId": sid, "modeId": mode}),
+                                );
+                            }
+                            None => flush(&st, &w, sid),
                         }
+                    }
+                    Some(Pending::SetMode) => {
+                        let sid = st.lock().unwrap().pending_session.clone().unwrap_or_default();
+                        flush(&st, &w, sid);
                     }
                     Some(Pending::Prompt) => {
                         let reason = res["stopReason"].as_str().unwrap_or("end_turn").to_string();

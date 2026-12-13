@@ -25,13 +25,22 @@ hud_auto_expand = true                   # expand automatically when the agent p
 # The terminal used for "open in terminal". {cwd} is replaced.
 terminal = ["ghostty", "--working-directory={cwd}", "-e"]
 
-# Harnesses. kind = "acp" speaks the Agent Client Protocol over stdio (streaming,
+# Harnesses. `mode` (acp only) picks the agent's permission mode; Claude Code's own
+# default is "auto". kind = "acp" speaks the Agent Client Protocol over stdio (streaming,
 # approvals, follow-ups). kind = "raw" runs a one-shot command; {prompt} and {session}
 # are substituted. If you define any [harness.*] table, the built-in set is replaced.
 [harness.claude]
 label = "Claude Code"
 kind = "acp"
 command = ["npx", "-y", "@agentclientprotocol/claude-agent-acp"]
+terminal_resume = ["claude", "--resume", "{session}"]
+
+# Same agent, but it asks before every change (answer in the HUD with y/a/n).
+[harness.claude-ask]
+label = "Claude Code (ask first)"
+kind = "acp"
+command = ["npx", "-y", "@agentclientprotocol/claude-agent-acp"]
+mode = "default"
 terminal_resume = ["claude", "--resume", "{session}"]
 
 [harness.opencode]
@@ -148,6 +157,10 @@ pub struct Harness {
     pub format: Option<String>,
     #[serde(default)]
     pub terminal_resume: Option<Vec<String>>,
+    /// acp only: session mode to switch to after creating the session, from the
+    /// agent's own list (Claude Code: default, acceptEdits, plan, auto, bypassPermissions).
+    #[serde(default)]
+    pub mode: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }

@@ -238,6 +238,7 @@ impl Hud {
             .propagate_natural_height(true)
             .child(&log)
             .build();
+        scroller.add_css_class("log-scroll");
 
         let reply = gtk::Entry::builder()
             .placeholder_text("Reply or follow up")
@@ -382,6 +383,10 @@ impl Hud {
                     });
                 }
             }
+            Event::Notice(n) => {
+                *c.text.borrow_mut() = None;
+                c.push_label(&n, "card-meta");
+            }
             Event::Error(e) => {
                 *c.text.borrow_mut() = None;
                 c.push_label(&e, "error");
@@ -500,7 +505,9 @@ impl Hud {
         glib::idle_add_local_once(move || {
             let Some(h) = w.upgrade() else { return };
             h.relayout_pending.set(false);
-            let (_, width, _, _) = h.stack.measure(gtk::Orientation::Horizontal, -1);
+            // Width = the cards' set width (their minimum), so content like an
+            // approval box can't nudge the HUD sideways.
+            let (width, _, _, _) = h.stack.measure(gtk::Orientation::Horizontal, -1);
             let (_, height, _, _) = h.stack.measure(gtk::Orientation::Vertical, width);
             h.window.set_default_size(width, height);
         });
@@ -649,8 +656,10 @@ impl Card {
         l.set_xalign(0.0);
         l.set_wrap(true);
         l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-        // Small natural width: the card's width decides where text wraps.
-        l.set_max_width_chars(20);
+        // Natural width close to the card's own, so a height measured without a
+        // width (scrolled window) matches the wrapped height. The HUD pins its
+        // width to the cards' set width, so this can't widen it.
+        l.set_max_width_chars(64);
         l.set_selectable(false);
         self.log.append(&l);
         l
@@ -672,6 +681,8 @@ impl Card {
         let (l, s) = cur.as_mut().unwrap();
         s.push_str(chunk);
         let src = s.trim_end();
+        // A whitespace-only chunk (common before a tool call) shouldn't leave a gap.
+        l.set_visible(!src.trim().is_empty());
         let markup = crate::md::to_pango(src);
         if gtk::pango::parse_markup(&markup, '\0').is_ok() {
             l.set_markup(&markup);
