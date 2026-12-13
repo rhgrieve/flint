@@ -204,6 +204,10 @@ list.results row.selected-row {
   margin: 0 10px 6px 10px;
   min-height: 26px;
 }
+/* The agent has exited: the box only shows the placeholder hint. */
+.reply:disabled {
+  background: transparent;
+}
 .card-foot {
   font-size: 10px;
   color: alpha(@flint_overlay, 0.32);
