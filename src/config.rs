@@ -36,6 +36,7 @@ label = "Claude Code"
 kind = "acp"
 command = ["npx", "-y", "@agentclientprotocol/claude-agent-acp"]
 terminal_resume = ["claude", "--resume", "{session}"]
+# model = "sonnet"                       # acp only: pick a model from the agent's list (default: its own)
 
 # Same agent, but it asks before every change (answer in the HUD with y/a/n).
 [harness.claude-ask]
@@ -98,8 +99,18 @@ pub struct AgentConfig {
     pub auto_promote: bool,
     pub auto_dismiss_secs: u64,
     pub notify: bool,
-    /// "hud" (top-right cards) or "inline" (answer under the launcher input).
-    pub display: String,
+    pub display: Display,
+}
+
+/// Where agent answers show up.
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Display {
+    /// Cards in the top-right HUD.
+    #[default]
+    Hud,
+    /// Under the launcher input.
+    Inline,
 }
 
 impl Default for AgentConfig {
@@ -110,7 +121,7 @@ impl Default for AgentConfig {
             auto_promote: true,
             auto_dismiss_secs: 0,
             notify: false,
-            display: "hud".into(),
+            display: Display::Hud,
         }
     }
 }
@@ -125,7 +136,17 @@ pub struct UiConfig {
     pub hud_expanded_width: i32,
     pub hud_max_height: i32,
     pub hud_auto_expand: bool,
-    pub theme: String,
+    pub theme: Theme,
+}
+
+#[derive(Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    /// Follow the Noctalia shell's palette (see README).
+    #[default]
+    Noctalia,
+    /// Built-in colours only.
+    Default,
 }
 
 impl Default for UiConfig {
@@ -138,7 +159,7 @@ impl Default for UiConfig {
             hud_expanded_width: 900,
             hud_max_height: 0,
             hud_auto_expand: true,
-            theme: "noctalia".into(),
+            theme: Theme::Noctalia,
         }
     }
 }
@@ -168,6 +189,10 @@ pub struct Harness {
     /// agent's own list (Claude Code: default, acceptEdits, plan, auto, bypassPermissions).
     #[serde(default)]
     pub mode: Option<String>,
+    /// acp only: model to select after creating the session, from the agent's
+    /// own list (Claude Code: "sonnet", "opus", ...; codex: "gpt-6.2-sol", ...).
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
 }
@@ -234,7 +259,9 @@ pub fn state_dir() -> PathBuf {
 }
 
 impl Config {
-    pub fn load() -> Config {
+    /// The config, plus a description of what was wrong with the file if it
+    /// didn't parse (the defaults are used then).
+    pub fn load() -> (Config, Option<String>) {
         let path = config_path();
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
@@ -246,10 +273,13 @@ impl Config {
                 SAMPLE.to_string()
             }
         };
+        let mut error = None;
         let mut cfg: Config = match toml::from_str(&text) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("flint: config error in {}: {e}; using defaults", path.display());
+                let msg = format!("config error in {}: {e}; using defaults", path.display());
+                eprintln!("flint: {msg}");
+                error = Some(msg);
                 toml::from_str(SAMPLE).expect("sample config parses")
             }
         };
@@ -263,12 +293,12 @@ impl Config {
         for (name, h) in cfg.harness.iter_mut() {
             h.name = name.clone();
         }
-        if !cfg.harness.contains_key(&cfg.agent.default) {
-            if let Some(first) = cfg.harness.keys().next() {
-                cfg.agent.default = first.clone();
-            }
+        if !cfg.harness.contains_key(&cfg.agent.default)
+            && let Some(first) = cfg.harness.keys().next()
+        {
+            cfg.agent.default = first.clone();
         }
-        cfg
+        (cfg, error)
     }
 
     pub fn agent_cwd(&self) -> PathBuf {
@@ -282,5 +312,34 @@ impl Config {
         let mut v: Vec<String> = self.harness.keys().cloned().collect();
         v.sort_by_key(|n| (n != &self.agent.default, n.clone()));
         v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_parses_with_enum_defaults() {
+        let c: Config = toml::from_str(SAMPLE).unwrap();
+        assert_eq!(c.agent.display, Display::Hud);
+        assert_eq!(c.ui.theme, Theme::Noctalia);
+        assert_eq!(c.harness["claude-ask"].mode.as_deref(), Some("default"));
+        assert_eq!(c.harness["claude"].model, None);
+        let d = Config::default();
+        assert_eq!((d.agent.display, d.ui.theme), (Display::Hud, Theme::Noctalia));
+    }
+
+    #[test]
+    fn enums_and_model_parse() {
+        let c: Config = toml::from_str(
+            "[agent]\ndisplay = \"inline\"\n[ui]\ntheme = \"default\"\n\
+             [harness.x]\nkind = \"acp\"\ncommand = [\"a\"]\nmodel = \"sonnet\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.agent.display, Display::Inline);
+        assert_eq!(c.ui.theme, Theme::Default);
+        assert_eq!(c.harness["x"].model.as_deref(), Some("sonnet"));
+        assert!(toml::from_str::<Config>("[ui]\ntheme = \"neon\"").is_err());
     }
 }
