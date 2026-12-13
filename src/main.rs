@@ -5,7 +5,9 @@ mod hud;
 mod ipc;
 mod launcher;
 mod md;
+mod menu;
 mod search;
+mod sys;
 mod theme;
 
 use config::Config;
@@ -15,6 +17,7 @@ use launcher::{Cmd, Launcher, Mode};
 use search::{Action, Frecency, Item, Kind, Searcher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use sys::{clipboard, open_path, open_with, spawn_detached, terminal_here};
 
 const USAGE: &str = "usage: flint [daemon | toggle | show [query] | hide | focus-hud | ask [--harness NAME] <prompt>]";
 
@@ -24,19 +27,25 @@ fn main() -> anyhow::Result<()> {
         None | Some("daemon") => run_daemon(),
         Some("show") if args.len() > 1 => ipc::send(&["show".into(), args[1..].join(" ")]),
         Some(c @ ("toggle" | "show" | "hide" | "focus-hud")) => ipc::send(&[c.to_string()]),
-        Some("ask") if args.len() > 1 => {
+        Some("ask") => {
             // flint ask [--harness NAME] <prompt>
             let (harness, rest) = match args.get(1).map(String::as_str) {
-                Some("--harness" | "-H") if args.len() > 3 => (args[2].clone(), &args[3..]),
+                Some("--harness" | "-H") => (args.get(2).cloned().unwrap_or_else(|| usage()), args.get(3..).unwrap_or_default()),
                 _ => (String::new(), &args[1..]),
             };
-            ipc::send(&["ask".into(), rest.join(" "), harness])
+            let prompt = rest.join(" ");
+            if prompt.trim().is_empty() {
+                usage();
+            }
+            ipc::send(&["ask".into(), prompt, harness])
         }
-        _ => {
-            eprintln!("{USAGE}");
-            std::process::exit(2)
-        }
+        _ => usage(),
     }
+}
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
+    std::process::exit(2)
 }
 
 fn load_apps() -> Vec<Item> {
@@ -50,7 +59,7 @@ fn load_apps() -> Vec<Item> {
             if let Some(d) = a.downcast_ref::<gio_unix::DesktopAppInfo>() {
                 for k in d.keywords().iter() {
                     hay.push(' ');
-                    hay.push_str(&k);
+                    hay.push_str(k);
                 }
                 if let Some(g) = d.generic_name() {
                     hay.push(' ');
@@ -62,11 +71,7 @@ fn load_apps() -> Vec<Item> {
             Some(Item {
                 kind: Kind::App,
                 subtitle: a.description().map(|s| s.to_string()).unwrap_or_default(),
-                icon: a
-                    .icon()
-                    .and_then(|i| IconExt::to_string(&i))
-                    .map(|s| format!("gicon:{s}"))
-                    .unwrap_or_else(|| "application-x-executable".into()),
+                icon: sys::app_icon(&a),
                 action: Action::App(id.clone()),
                 key: format!("app:{id}"),
                 haystack: hay,
@@ -78,6 +83,9 @@ fn load_apps() -> Vec<Item> {
 }
 
 fn run_daemon() -> anyhow::Result<()> {
+    history::mark_daemon_start();
+    // Agent stderr logs pile up one per run; keep the newest.
+    std::thread::spawn(|| sys::prune_dir(&config::state_dir().join("logs"), 200));
     let (ipc_tx, ipc_rx) = async_channel::unbounded::<Vec<String>>();
     ipc::listen(ipc_tx)?;
 
@@ -175,8 +183,21 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
         let inline = cfg.agent.display == "inline";
         launcher.set_on_activate(move |item, mode, harness| {
             let (Some(l), Some(h)) = (l.upgrade(), h.upgrade()) else { return };
-            if item.kind != Kind::Ask {
+            // Ask and recent-task keys never repeat, so they'd only grow the file.
+            if !matches!(item.kind, Kind::Ask | Kind::Recent) {
                 frecency.lock().unwrap().record(&item.key);
+            }
+            // Ctrl+Enter on a task with nothing to resume: say so rather than
+            // quietly re-running it.
+            if let (Action::Recent(e), Mode::Alt) = (&item.action, mode) {
+                if h.resume_entry(e) {
+                    l.hide();
+                } else if e.session.is_none() {
+                    l.flash("No session to resume");
+                } else {
+                    l.flash("This harness can't resume in a terminal");
+                }
+                return;
             }
             // display = "inline": the answer shows under the input instead.
             if let (true, Action::Ask(p), Mode::Primary) = (inline, &item.action, mode) {
@@ -228,10 +249,6 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
     });
 }
 
-fn clipboard() -> gdk::Clipboard {
-    gdk::Display::default().unwrap().clipboard()
-}
-
 fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, terminal: &[String]) {
     match (&item.action, mode) {
         (Action::App(id), Mode::Copy) => clipboard().set_text(id),
@@ -244,23 +261,16 @@ fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, terminal
             }
         }
         (Action::Open(p), Mode::Copy) => clipboard().set_text(&p.display().to_string()),
-        (Action::Open(p), Mode::Alt) => {
-            let dir = if p.is_dir() { p.clone() } else { p.parent().map(|x| x.to_path_buf()).unwrap_or_default() };
-            open_path(&dir, terminal);
-        }
+        (Action::Open(p), Mode::Alt) => open_path(&sys::dir_of(p), terminal),
         (Action::Open(p), Mode::Primary) => open_path(p, terminal),
         (Action::Exec(cmd), Mode::Copy) => clipboard().set_text(cmd),
-        (Action::Exec(cmd), _) => hud::spawn_detached(&["sh".into(), "-c".into(), cmd.clone()]),
+        (Action::Exec(cmd), _) => spawn_detached(&["sh".into(), "-c".into(), cmd.clone()]),
         (Action::Ask(p), Mode::Copy) => clipboard().set_text(p),
         (Action::Ask(p), _) => hud.start(p.clone(), harness),
         (Action::Recent(e), Mode::Copy) => clipboard().set_text(&e.prompt),
-        // Ctrl+Enter on a past task resumes it in a terminal; Enter re-runs it
-        // in the folder it ran in.
-        (Action::Recent(e), Mode::Alt | Mode::Primary) => {
-            if mode == Mode::Primary || !hud.resume_entry(e) {
-                hud.start_in(e.prompt.clone(), &e.harness, Some(e.cwd.clone().into()));
-            }
-        }
+        // Enter re-runs a past task in the folder it ran in. (Ctrl+Enter
+        // resumes it; set_on_activate handles that before getting here.)
+        (Action::Recent(e), _) => hud.start_in(e.prompt.clone(), &e.harness, Some(e.cwd.clone().into())),
     }
 }
 
@@ -272,81 +282,7 @@ fn run_command(cmd: Cmd, terminal: &[String]) {
             Some(app) if open_with(app.upcast_ref(), &p, terminal) => {}
             _ => eprintln!("flint: open {} with {id} failed", p.display()),
         },
-        Cmd::OpenTerminal(dir) => hud::spawn_detached(&terminal_here(terminal, &dir)),
+        Cmd::OpenTerminal(dir) => spawn_detached(&terminal_here(terminal, &dir)),
         Cmd::Copy(text) => clipboard().set_text(&text),
-        // Handled inside the launcher.
-        Cmd::Activate(_) | Cmd::OpenWithMenu(_) | Cmd::Prefill(_) => {}
-    }
-}
-
-/// The configured terminal opened on `dir` with its default shell. The config
-/// ends in "-e" (a command follows when resuming), which must go here.
-fn terminal_here(terminal: &[String], dir: &std::path::Path) -> Vec<String> {
-    let cwd = dir.display().to_string();
-    let mut argv: Vec<String> = terminal.iter().map(|a| a.replace("{cwd}", &cwd)).collect();
-    if argv.len() > 1 && matches!(argv.last().map(String::as_str), Some("-e" | "-x" | "--" | "--command" | "--execute")) {
-        argv.pop();
-    }
-    argv
-}
-
-pub fn content_type(p: &std::path::Path) -> String {
-    if p.is_dir() {
-        "inode/directory".to_string()
-    } else {
-        gio::content_type_guess(Some(p), None::<&[u8]>).0.to_string()
-    }
-}
-
-/// Open a file or folder with its default app. xdg-open on a bare compositor
-/// runs terminal apps (micro, nvim, ...) with no terminal, so they exit at
-/// once; Flint starts those inside the configured terminal instead.
-fn open_path(p: &std::path::Path, terminal: &[String]) {
-    if let Some(app) = gio::AppInfo::default_for_type(&content_type(p), false) {
-        if open_with(&app, p, terminal) {
-            return;
-        }
-    }
-    hud::spawn_detached(&["xdg-open".into(), p.display().to_string()]);
-}
-
-/// Launch `app` on `p`, inside the terminal if it's a terminal app.
-fn open_with(app: &gio::AppInfo, p: &std::path::Path, terminal: &[String]) -> bool {
-    let wants_terminal = app
-        .downcast_ref::<gio_unix::DesktopAppInfo>()
-        .map(|d| d.boolean("Terminal"))
-        .unwrap_or(false);
-    if wants_terminal {
-        if let Some(cmdline) = app.commandline() {
-            let cwd = if p.is_dir() { p.to_path_buf() } else { p.parent().map(|x| x.to_path_buf()).unwrap_or_default() };
-            let cwd = cwd.display().to_string();
-            let mut argv: Vec<String> = terminal.iter().map(|a| a.replace("{cwd}", &cwd)).collect();
-            argv.extend(
-                cmdline
-                    .to_string_lossy()
-                    .split_whitespace()
-                    .filter(|t| !t.starts_with('%'))
-                    .map(String::from),
-            );
-            argv.push(p.display().to_string());
-            hud::spawn_detached(&argv);
-            return true;
-        }
-    }
-    let ctx = gdk::Display::default().unwrap().app_launch_context();
-    app.launch(&[gio::File::for_path(p)], Some(&ctx)).is_ok()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn terminal_here_drops_exec_flag() {
-        let dir = std::path::Path::new("/tmp/x y");
-        let t = |v: &[&str]| terminal_here(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>(), dir);
-        assert_eq!(t(&["ghostty", "--working-directory={cwd}", "-e"]), ["ghostty", "--working-directory=/tmp/x y"]);
-        assert_eq!(t(&["foot", "-D", "{cwd}"]), ["foot", "-D", "/tmp/x y"]);
-        assert_eq!(t(&["kitty", "--directory", "{cwd}", "--"]), ["kitty", "--directory", "/tmp/x y"]);
     }
 }

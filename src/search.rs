@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 
+pub use crate::sys::tilde;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Ask,
@@ -48,6 +50,17 @@ impl Kind {
         }
     }
 
+    /// Tag at the right of a result row.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Kind::Ask => "↵ run",
+            Kind::App => "App",
+            Kind::Setting => "Setting",
+            Kind::Recent => "Task",
+            Kind::File => "File",
+        }
+    }
+
     /// Cap per section; a scoped search shows more of its one kind.
     fn cap_scoped(self, scoped: bool) -> usize {
         if scoped { self.cap() * 3 } else { self.cap() }
@@ -87,6 +100,25 @@ pub struct Item {
     pub score: u32,
 }
 
+impl Item {
+    /// The "Ask <harness>" row that sends `text` to the agent.
+    pub fn ask(text: &str, harness_label: &str) -> Item {
+        Item {
+            kind: Kind::Ask,
+            title: match split_dir_prefix(text.trim_start_matches('>')) {
+                Some((dir, _)) => format!("Ask {harness_label} in {}", tilde(&dir)),
+                None => format!("Ask {harness_label}"),
+            },
+            subtitle: text.to_string(),
+            icon: "starred-symbolic".into(),
+            action: Action::Ask(text.to_string()),
+            key: "ask".into(),
+            haystack: String::new(),
+            score: 0,
+        }
+    }
+}
+
 pub struct Section {
     pub kind: Kind,
     pub items: Vec<Item>,
@@ -102,7 +134,7 @@ pub struct Request {
 
 // ---------- frecency ----------
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Frecency {
     map: HashMap<String, (u32, u64)>,
 }
@@ -112,18 +144,22 @@ impl Frecency {
         crate::config::state_dir().join("frecency.json")
     }
     pub fn load() -> Self {
-        let map = std::fs::read_to_string(Self::path())
+        let mut map: HashMap<String, (u32, u64)> = std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default();
+        // Older versions recorded "recent:<id>" keys, which never repeat.
+        map.retain(|k, _| !k.starts_with("recent:"));
         Self { map }
     }
     pub fn record(&mut self, key: &str) {
         let e = self.map.entry(key.to_string()).or_insert((0, 0));
         e.0 += 1;
         e.1 = history::now_ms();
-        if let Ok(s) = serde_json::to_string(&self.map) {
-            let _ = std::fs::write(Self::path(), s);
+        if let Ok(s) = serde_json::to_string(&self.map)
+            && let Err(e) = crate::sys::write_atomic(&Self::path(), s.as_bytes())
+        {
+            eprintln!("flint: save frecency: {e}");
         }
     }
     /// Roughly "uses per week, decayed".
@@ -222,6 +258,8 @@ pub fn spawn_file_indexer(cfg: FilesConfig) -> Arc<RwLock<Vec<FileEntry>>> {
         let mut v = Vec::new();
         'roots: for root in &cfg.roots {
             let excl = cfg.exclude.clone();
+            // hidden(true) already skips dot-dirs (.git, .cache, .venv), so
+            // the exclude list only matters for the rest.
             let walker = ignore::WalkBuilder::new(expand(root))
                 .hidden(true)
                 .git_ignore(true)
@@ -306,13 +344,7 @@ fn recent_item(e: &Entry, workspace: &Path) -> Item {
 }
 
 fn file_item(f: &FileEntry, score: u32) -> Item {
-    let home = dirs::home_dir().unwrap_or_default();
-    let parent = f.path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let shown = match parent.strip_prefix(&home) {
-        Ok(rel) if rel.as_os_str().is_empty() => "~".to_string(),
-        Ok(rel) => format!("~/{}", rel.display()),
-        Err(_) => parent.display().to_string(),
-    };
+    let shown = tilde(f.path.parent().unwrap_or(Path::new("")));
     let is_dir = f.path.is_dir();
     Item {
         kind: Kind::File,
@@ -329,7 +361,9 @@ fn file_item(f: &FileEntry, score: u32) -> Item {
 impl Searcher {
     fn search(&self, req: &Request, m: &mut Matcher, pm: &mut Matcher) -> Vec<Section> {
         let q = req.query.trim();
-        let frec = self.frecency.lock().unwrap();
+        // A snapshot: the GTK thread takes this lock on Enter, so don't hold it
+        // across plocate or a directory listing.
+        let frec = self.frecency.lock().unwrap().clone();
         let history = self.history.lock().unwrap().clone();
         let scope = req.scope;
         let scoped = scope.is_some();
@@ -339,12 +373,7 @@ impl Searcher {
             let items: Vec<Item> = match scope {
                 Some(Kind::App) => {
                     let mut apps = self.apps.clone();
-                    apps.sort_by(|a, b| {
-                        frec.weight(&b.key)
-                            .partial_cmp(&frec.weight(&a.key))
-                            .unwrap()
-                            .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                    });
+                    sort_by_frecency(&mut apps, &frec);
                     apps
                 }
                 Some(Kind::Setting) => self.settings.clone(),
@@ -356,12 +385,7 @@ impl Searcher {
 
         if q.is_empty() {
             let mut apps = self.apps.clone();
-            apps.sort_by(|a, b| {
-                frec.weight(&b.key)
-                    .partial_cmp(&frec.weight(&a.key))
-                    .unwrap()
-                    .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-            });
+            sort_by_frecency(&mut apps, &frec);
             apps.truncate(6);
             let recents: Vec<Item> = history.iter().take(3).map(|e| recent_item(e, &self.workspace)).collect();
             let mut out = vec![Section { kind: Kind::App, items: apps }];
@@ -371,19 +395,7 @@ impl Searcher {
             return out;
         }
 
-        let ask = |text: &str| Item {
-            kind: Kind::Ask,
-            title: match split_dir_prefix(text.trim_start_matches('>')) {
-                Some((dir, _)) => format!("Ask {} in {}", req.harness_label, tilde(&dir)),
-                None => format!("Ask {}", req.harness_label),
-            },
-            subtitle: text.to_string(),
-            icon: "starred-symbolic".into(),
-            action: Action::Ask(text.to_string()),
-            key: "ask".into(),
-            haystack: String::new(),
-            score: 0,
-        };
+        let ask = |text: &str| Item::ask(text, &req.harness_label);
 
         if scope == Some(Kind::Ask) {
             return vec![Section { kind: Kind::Ask, items: vec![ask(q)] }];
@@ -423,13 +435,13 @@ impl Searcher {
         } else {
             Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart)
         };
+        let ql = q.to_lowercase();
         let mut buf = Vec::new();
         let mut score_items = |items: &[Item], kind: Kind, m: &mut Matcher| -> Vec<Item> {
             let mut v: Vec<Item> = items
                 .iter()
                 .filter_map(|it| {
                     // Title matches beat keyword/description matches.
-                    let ql = q.to_lowercase();
                     let hay = it.haystack.to_lowercase();
                     let s = if kind == Kind::Recent {
                         // Prompts are long sentences: only whole-word substrings count.
@@ -453,7 +465,7 @@ impl Searcher {
                     Some(it)
                 })
                 .collect();
-            v.sort_by(|a, b| b.score.cmp(&a.score));
+            v.sort_by_key(|i| std::cmp::Reverse(i.score));
             drop_weak(&mut v);
             v.truncate(kind.cap_scoped(scoped));
             v
@@ -479,7 +491,7 @@ impl Searcher {
                     Some((s.saturating_sub(depth), i))
                 })
                 .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            scored.sort_by_key(|s| std::cmp::Reverse(s.0));
             scored.truncate(Kind::File.cap_scoped(scoped) * 3);
             scored
                 .into_iter()
@@ -491,7 +503,7 @@ impl Searcher {
                 })
                 .collect()
         };
-        files.sort_by(|a, b| b.score.cmp(&a.score));
+        files.sort_by_key(|i| std::cmp::Reverse(i.score));
         drop_weak(&mut files);
         files.truncate(Kind::File.cap_scoped(scoped));
 
@@ -519,7 +531,6 @@ impl Searcher {
         }
 
         let words = q.split_whitespace().count();
-        let ql = q.to_lowercase();
         let strong_title = sections
             .iter()
             .flat_map(|s| s.items.iter())
@@ -535,20 +546,21 @@ impl Searcher {
     }
 }
 
+/// Most used first, then by name.
+fn sort_by_frecency(apps: &mut [Item], frec: &Frecency) {
+    apps.sort_by(|a, b| {
+        frec.weight(&b.key)
+            .partial_cmp(&frec.weight(&a.key))
+            .unwrap()
+            .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+    });
+}
+
 /// Drop fuzzy matches far weaker than the best one in their group
 /// ("wifi" shouldn't list windowFilter.ts next to wifi_status.jpg).
 fn drop_weak(v: &mut Vec<Item>) {
     if let Some(top) = v.first().map(|i| i.score) {
         v.retain(|i| i.score * 2 >= top);
-    }
-}
-
-/// Show a path the way the user typed it (~ for home).
-pub fn tilde(p: &std::path::Path) -> String {
-    let home = dirs::home_dir().unwrap_or_default();
-    match p.strip_prefix(&home) {
-        Ok(rel) => format!("~/{}", rel.display()),
-        Err(_) => p.display().to_string(),
     }
 }
 
@@ -583,7 +595,7 @@ fn list_dir_prefix(q: &str) -> Vec<Item> {
         (full.clone(), String::new())
     } else {
         (
-            full.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+            full.parent().map(Path::to_path_buf).unwrap_or_default(),
             full.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default(),
         )
     };

@@ -1,6 +1,9 @@
+use crate::menu::{self, Menu, MenuCmd};
 use crate::search::{tilde, Action, Item, Kind, Request, Section};
+use crate::sys;
+use gtk::pango::EllipsizeMode;
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
+use gtk::{gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -16,72 +19,60 @@ pub enum Mode {
     Copy,
 }
 
-/// What a Ctrl+K menu entry does.
+/// Ctrl+K menu actions the daemon carries out (the rest stay in the launcher).
 #[derive(Clone, Debug)]
 pub enum Cmd {
-    /// Same as Enter / Ctrl+Enter / Ctrl+Y on the item.
-    Activate(Mode),
     Open(PathBuf),
     /// (desktop app id, path)
     OpenWith(String, PathBuf),
     OpenTerminal(PathBuf),
     Copy(String),
-    /// Second-level list of apps for this path (launcher only).
-    OpenWithMenu(PathBuf),
-    /// Put text in the query and send it to the agent on Enter (launcher only).
-    Prefill(String),
 }
 
-#[derive(Clone)]
-struct MenuEntry {
-    label: String,
-    icon: String,
-    hint: &'static str,
-    cmd: Cmd,
+/// What the stack shows; each has its own footer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum View {
+    Results,
+    Menu,
+    Inline,
 }
 
-struct Menu {
-    item: Item,
-    title: String,
-    /// Every action, and the ones matching what you've typed.
-    all: Vec<MenuEntry>,
-    entries: Vec<MenuEntry>,
-    filter: String,
-    sel: usize,
-    /// Where Esc goes back to ("Open with…" is a second level).
-    parent: Option<Box<Menu>>,
-}
-
-impl Menu {
-    fn new(item: Item, title: String, entries: Vec<MenuEntry>, parent: Option<Box<Menu>>) -> Self {
-        Menu { item, title, all: entries.clone(), entries, filter: String::new(), sel: 0, parent }
+impl View {
+    fn name(self) -> &'static str {
+        match self {
+            View::Results => "results",
+            View::Menu => "menu",
+            View::Inline => "inline",
+        }
     }
 
-    /// Keep the actions whose label contains every typed word.
-    fn refilter(&mut self) {
-        let f = self.filter.to_lowercase();
-        self.entries = self
-            .all
-            .iter()
-            .filter(|e| f.split_whitespace().all(|w| e.label.to_lowercase().contains(w)))
-            .cloned()
-            .collect();
-        self.sel = 0;
+    fn footer(self) -> &'static str {
+        match self {
+            View::Results => FOOTER,
+            View::Menu => MENU_FOOTER,
+            View::Inline => INLINE_FOOTER,
+        }
     }
 }
+
+type ActivateFn = Box<dyn Fn(Item, Mode, String)>;
+type CommandFn = Box<dyn Fn(Cmd)>;
+type KeyFn = Box<dyn Fn(gdk::Key, gdk::ModifierType) -> glib::Propagation>;
 
 const FOOTER: &str = "↵ open   ⇥ ask / complete   ctrl+↵ folder / terminal   ctrl+y copy   ctrl+k actions   ctrl+h harness   esc close";
 const MENU_FOOTER: &str = "type to filter   ↵ run   ↑↓ move   esc back";
 const INLINE_FOOTER: &str = "type to follow up   y/a/n answer   ctrl+c stop   ctrl+t terminal   esc close";
 
 pub struct Launcher {
-    pub window: gtk::Window,
+    window: gtk::Window,
     entry: gtk::Entry,
     list: gtk::ListBox,
     scroller: gtk::ScrolledWindow,
     stack: gtk::Stack,
+    view: Cell<View>,
     menu_list: gtk::ListBox,
     menu_scroller: gtk::ScrolledWindow,
+    /// Set exactly while the view is View::Menu.
     menu: RefCell<Option<Menu>>,
     /// Where inline answers (display = "inline") are shown.
     inline_box: gtk::Box,
@@ -109,9 +100,9 @@ pub struct Launcher {
     harnesses: Vec<(String, String)>, // (name, label)
     harness_idx: Cell<usize>,
     search_tx: mpsc::Sender<Request>,
-    on_activate: RefCell<Option<Box<dyn Fn(Item, Mode, String)>>>,
-    on_command: RefCell<Option<Box<dyn Fn(Cmd)>>>,
-    on_inline_key: RefCell<Option<Box<dyn Fn(gdk::Key, gdk::ModifierType) -> glib::Propagation>>>,
+    on_activate: RefCell<Option<ActivateFn>>,
+    on_command: RefCell<Option<CommandFn>>,
+    on_inline_key: RefCell<Option<KeyFn>>,
     on_hide: RefCell<Option<Box<dyn Fn()>>>,
 }
 
@@ -179,16 +170,15 @@ impl Launcher {
             .child(&menu_list)
             .build();
         let stack = gtk::Stack::new();
-        stack.add_named(&scroller, Some("results"));
-        stack.add_named(&menu_scroller, Some("menu"));
+        stack.add_named(&scroller, Some(View::Results.name()));
+        stack.add_named(&menu_scroller, Some(View::Menu.name()));
         let inline_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        inline_box.add_css_class("inline-host");
         let inline_scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .child(&inline_box)
             .build();
-        stack.add_named(&inline_scroller, Some("inline"));
+        stack.add_named(&inline_scroller, Some(View::Inline.name()));
 
         let div1 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         div1.add_css_class("divider");
@@ -224,6 +214,7 @@ impl Launcher {
             list,
             scroller,
             stack,
+            view: Cell::new(View::Results),
             menu_list,
             menu_scroller,
             menu: RefCell::new(None),
@@ -272,10 +263,9 @@ impl Launcher {
                         return; // set_text above already re-ran this handler
                     }
                     *t.prev_text.borrow_mut() = e.text().to_string();
-                    // Typing returns from the action menu (or an inline
-                    // answer) to the results.
+                    // An edit (a paste, a prefill) shows the results again.
                     t.close_menu();
-                    if !e.text().is_empty() && t.stack.visible_child_name().as_deref() == Some("inline") {
+                    if !e.text().is_empty() {
                         t.show_results();
                     }
                     if e.text().is_empty() {
@@ -358,6 +348,24 @@ impl Launcher {
         self.entry.set_position(-1);
     }
 
+    /// One view at a time, each with its own footer.
+    fn set_view(&self, v: View) {
+        self.view.set(v);
+        self.stack.set_visible_child_name(v.name());
+        self.footer.set_text(v.footer());
+    }
+
+    /// A short note in the footer, until the view changes or a few seconds pass.
+    pub fn flash(&self, msg: &str) {
+        self.footer.set_text(msg);
+        let (footer, msg) = (self.footer.clone(), msg.to_string());
+        glib::timeout_add_seconds_local_once(3, move || {
+            if footer.text() == msg {
+                footer.set_text(FOOTER);
+            }
+        });
+    }
+
     pub fn hide(&self) {
         self.window.set_visible(false);
         self.catcher.set_visible(false);
@@ -419,14 +427,13 @@ impl Launcher {
     pub fn show_inline(&self) {
         self.close_menu();
         self.entry.set_text("");
-        self.stack.set_visible_child_name("inline");
-        self.footer.set_text(INLINE_FOOTER);
+        self.set_view(View::Inline);
     }
 
+    /// Leave the inline answer (the menu closes via close_menu()).
     pub fn show_results(&self) {
-        if self.stack.visible_child_name().as_deref() == Some("inline") {
-            self.stack.set_visible_child_name("results");
-            self.footer.set_text(FOOTER);
+        if self.view.get() == View::Inline {
+            self.set_view(View::Results);
         }
     }
 
@@ -461,21 +468,16 @@ impl Launcher {
         let multiple = sections.len() > 1;
         for sec in sections {
             if multiple || sec.kind != Kind::Ask {
-                let h = gtk::Label::new(Some(sec.kind.label()));
-                h.add_css_class("section-header");
-                h.set_xalign(0.0);
-                let row = gtk::ListBoxRow::new();
-                row.set_child(Some(&h));
-                row.set_activatable(false);
-                row.set_selectable(false);
-                row.set_focusable(false);
-                self.list.append(&row);
+                self.list.append(&header_row(sec.kind.label()));
                 rows.push(None);
             }
             for it in sec.items {
                 let row = gtk::ListBoxRow::new();
                 row.set_focusable(false);
-                row.set_child(Some(&result_widget(&it)));
+                // Paths keep their end (the folder name) visible.
+                let ellipsize = if it.kind == Kind::File { EllipsizeMode::Start } else { EllipsizeMode::End };
+                let size = if it.kind == Kind::App { 24 } else { 18 };
+                row.set_child(Some(&row_widget(&it.icon, size, &it.title, Some((&it.subtitle, ellipsize)), it.kind.tag())));
                 if it.kind == Kind::Ask {
                     row.add_css_class("ask");
                 }
@@ -541,17 +543,7 @@ impl Launcher {
         if text.is_empty() {
             return;
         }
-        let it = Item {
-            kind: Kind::Ask,
-            title: String::new(),
-            subtitle: text.clone(),
-            icon: String::new(),
-            action: crate::search::Action::Ask(text),
-            key: "ask".into(),
-            haystack: String::new(),
-            score: 0,
-        };
-        self.fire(it, Mode::Primary);
+        self.fire(Item::ask(&text, &self.harness_label()), Mode::Primary);
     }
 
     /// Tab completes to the selected file or folder: always in path mode, and
@@ -565,14 +557,14 @@ impl Launcher {
         let path_mode = text.starts_with('/') || text.starts_with("~/");
         let one_word = !text.trim().is_empty() && !text.trim().contains(char::is_whitespace);
         let selected = self.selected_item();
-        let is_path = matches!(selected.as_ref().map(|i| &i.action), Some(crate::search::Action::Open(_)));
+        let is_path = matches!(selected.as_ref().map(|i| &i.action), Some(Action::Open(_)));
         if !path_mode && !(one_word && is_path) {
             return false;
         }
         let Some(it) = selected else { return true };
-        if let crate::search::Action::Open(p) = &it.action {
+        if let Action::Open(p) = &it.action {
             // Keep an absolute path you typed; otherwise use the shorter ~ form.
-            let mut s = if text.starts_with('/') { p.display().to_string() } else { crate::search::tilde(p) };
+            let mut s = if text.starts_with('/') { p.display().to_string() } else { tilde(p) };
             if p.is_dir() {
                 s.push('/');
             }
@@ -586,42 +578,31 @@ impl Launcher {
 
     fn open_menu(&self) {
         let Some(item) = self.selected_item() else { return };
-        let entries = self.menu_entries(&item);
+        let entries = menu::menu_entries(&item, &self.harness_label());
         let title = format!("Actions · {}", if item.title.is_empty() { &item.subtitle } else { &item.title });
         self.show_menu(Menu::new(item, title, entries, None));
     }
 
     fn show_menu(&self, m: Menu) {
         self.menu_list.remove_all();
-        let title = if m.filter.is_empty() { m.title.clone() } else { format!("{} · \u{201c}{}\u{201d}", m.title, m.filter) };
-        let h = gtk::Label::new(Some(&title));
-        h.add_css_class("section-header");
-        h.set_xalign(0.0);
-        h.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let row = gtk::ListBoxRow::new();
-        row.set_child(Some(&h));
-        row.set_activatable(false);
-        row.set_selectable(false);
-        row.set_focusable(false);
-        self.menu_list.append(&row);
+        self.menu_list.append(&header_row(&m.header()));
         for e in &m.entries {
             let row = gtk::ListBoxRow::new();
             row.set_focusable(false);
-            row.set_child(Some(&menu_widget(e)));
+            row.set_child(Some(&row_widget(&e.icon, 18, &e.label, None, e.hint)));
             self.menu_list.append(&row);
         }
         let sel = m.sel;
         *self.menu.borrow_mut() = Some(m);
-        self.stack.set_visible_child_name("menu");
-        self.footer.set_text(MENU_FOOTER);
+        self.set_view(View::Menu);
         self.menu_scroller.vadjustment().set_value(0.0);
         mark_row(&self.menu_list, &self.menu_scroller, None, sel + 1);
     }
 
     fn close_menu(&self) {
-        if self.menu.borrow_mut().take().is_some() {
-            self.stack.set_visible_child_name("results");
-            self.footer.set_text(FOOTER);
+        if self.view.get() == View::Menu {
+            self.menu.borrow_mut().take();
+            self.set_view(View::Results);
         }
     }
 
@@ -653,8 +634,8 @@ impl Launcher {
             (m.item.clone(), e.cmd.clone())
         };
         match cmd {
-            Cmd::OpenWithMenu(p) => {
-                let entries = open_with_entries(&p);
+            MenuCmd::OpenWithMenu(p) => {
+                let entries = menu::open_with_entries(&p);
                 if entries.is_empty() {
                     return;
                 }
@@ -662,19 +643,23 @@ impl Launcher {
                 let title = format!("Open {} with", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
                 self.show_menu(Menu::new(item, title, entries, parent));
             }
-            Cmd::Prefill(text) => {
+            MenuCmd::Prefill(text) => {
                 self.close_menu();
-                self.force_ask.set(true);
+                // set_text on a non-empty entry first reports "" to the
+                // changed handler, which clears force_ask: set it after, then
+                // re-query so the search sees the ">" too.
                 self.entry.set_text(&text);
+                self.force_ask.set(true);
+                self.query();
                 self.entry.grab_focus();
                 self.entry.select_region(-1, -1);
                 self.entry.set_position(-1);
             }
-            Cmd::Activate(mode) => {
+            MenuCmd::Activate(mode) => {
                 self.close_menu();
                 self.fire(item, mode);
             }
-            cmd => {
+            MenuCmd::Run(cmd) => {
                 self.close_menu();
                 if let Some(f) = self.on_command.borrow().as_ref() {
                     f(cmd);
@@ -683,70 +668,9 @@ impl Launcher {
         }
     }
 
-    fn menu_entries(&self, it: &Item) -> Vec<MenuEntry> {
-        let e = |label: &str, icon: &str, hint: &'static str, cmd: Cmd| MenuEntry {
-            label: label.into(),
-            icon: icon.into(),
-            hint,
-            cmd,
-        };
-        match &it.action {
-            Action::Open(p) => {
-                let dir = if p.is_dir() { p.clone() } else { p.parent().map(|x| x.to_path_buf()).unwrap_or_default() };
-                let parent = p.parent().map(|x| x.to_path_buf()).unwrap_or_default();
-                let mut v = vec![
-                    e("Open", "document-open-symbolic", "↵", Cmd::Activate(Mode::Primary)),
-                    e("Open with…", "view-more-symbolic", "", Cmd::OpenWithMenu(p.clone())),
-                    e("Open containing folder", "folder-open-symbolic", if p.is_dir() { "" } else { "ctrl+↵" }, Cmd::Open(parent)),
-                    e("Copy path", "edit-copy-symbolic", "ctrl+y", Cmd::Activate(Mode::Copy)),
-                    e("Open in terminal", "utilities-terminal-symbolic", "", Cmd::OpenTerminal(dir.clone())),
-                ];
-                if p.is_dir() {
-                    // Runs inside the folder.
-                    v.push(e("Ask agent in this folder", "starred-symbolic", "", Cmd::Prefill(format!("{}: ", tilde(p)))));
-                } else {
-                    // Runs next to the file, which the prompt names.
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    v.push(e("Ask agent about this", "starred-symbolic", "", Cmd::Prefill(format!("{}: {name} ", tilde(&dir)))));
-                    v.push(e("Run agent in this folder", "folder-symbolic", "", Cmd::Prefill(format!("{}: ", tilde(&dir)))));
-                }
-                v
-            }
-            Action::App(id) => {
-                let mut v = vec![
-                    e("Open", "system-run-symbolic", "↵", Cmd::Activate(Mode::Primary)),
-                    e("Copy name", "edit-copy-symbolic", "", Cmd::Copy(it.title.clone())),
-                ];
-                let cmdline = gio_unix::DesktopAppInfo::new(id).and_then(|a| a.commandline());
-                if let Some(c) = cmdline {
-                    v.push(e("Copy command", "edit-copy-symbolic", "", Cmd::Copy(c.to_string_lossy().into_owned())));
-                }
-                v
-            }
-            Action::Exec(_) => vec![
-                e("Run", "system-run-symbolic", "↵", Cmd::Activate(Mode::Primary)),
-                e("Copy command", "edit-copy-symbolic", "ctrl+y", Cmd::Activate(Mode::Copy)),
-            ],
-            Action::Ask(_) => vec![
-                e(&format!("Ask {}", self.harness_label()), "starred-symbolic", "↵", Cmd::Activate(Mode::Primary)),
-                e("Copy prompt", "edit-copy-symbolic", "ctrl+y", Cmd::Activate(Mode::Copy)),
-            ],
-            Action::Recent(r) => {
-                let mut v = vec![];
-                if r.session.is_some() {
-                    v.push(e("Resume in terminal", "utilities-terminal-symbolic", "ctrl+↵", Cmd::Activate(Mode::Alt)));
-                }
-                v.push(e("Re-run", "view-refresh-symbolic", "↵", Cmd::Activate(Mode::Primary)));
-                v.push(e("Copy prompt", "edit-copy-symbolic", "ctrl+y", Cmd::Activate(Mode::Copy)));
-                v.push(e("Open task folder", "folder-open-symbolic", "", Cmd::Open(r.cwd.clone().into())));
-                v
-            }
-        }
-    }
-
     fn on_key(&self, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-        if self.stack.visible_child_name().as_deref() == Some("inline") {
+        if self.view.get() == View::Inline {
             if key == gdk::Key::Escape {
                 self.hide();
                 return glib::Propagation::Stop;
@@ -756,7 +680,7 @@ impl Launcher {
             }
             return glib::Propagation::Proceed;
         }
-        if self.menu.borrow().is_some() {
+        if self.view.get() == View::Menu {
             // Typing filters the actions.
             let typed = key.to_unicode().filter(|c| !ctrl && !c.is_control());
             if typed.is_some() || (key == gdk::Key::BackSpace && !ctrl) {
@@ -773,7 +697,8 @@ impl Launcher {
                 }
                 return glib::Propagation::Stop;
             }
-            match key {
+            // Shortcuts match with Caps Lock on too.
+            match key.to_lower() {
                 // Esc clears the filter first, then goes back a level.
                 gdk::Key::Escape if self.menu.borrow().as_ref().is_some_and(|m| !m.filter.is_empty()) => {
                     let m = self.menu.borrow_mut().take();
@@ -790,13 +715,12 @@ impl Launcher {
                 gdk::Key::n | gdk::Key::j if ctrl => self.menu_move(1),
                 gdk::Key::p if ctrl => self.menu_move(-1),
                 gdk::Key::Return | gdk::Key::KP_Enter => self.run_menu(),
-                gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {}
-                // Other keys would act on the hidden results.
+                // Other keys (Tab, ...) would act on the hidden results.
                 _ => {}
             }
             return glib::Propagation::Stop;
         }
-        match key {
+        match key.to_lower() {
             gdk::Key::Escape => {
                 if !self.entry.text().is_empty() {
                     self.entry.set_text("");
@@ -854,95 +778,49 @@ fn mark_row(list: &gtk::ListBox, scroller: &gtk::ScrolledWindow, old: Option<usi
     }
 }
 
-/// Apps that can open `p`, the default first.
-fn open_with_entries(p: &std::path::Path) -> Vec<MenuEntry> {
-    let ctype = crate::content_type(p);
-    let default = gio::AppInfo::default_for_type(&ctype, false).and_then(|a| a.id());
-    let mut v: Vec<MenuEntry> = gio::AppInfo::all_for_type(&ctype)
-        .into_iter()
-        .filter_map(|a| {
-            let id = a.id()?;
-            Some(MenuEntry {
-                label: a.display_name().to_string(),
-                icon: a
-                    .icon()
-                    .and_then(|i| IconExt::to_string(&i))
-                    .map(|s| format!("gicon:{s}"))
-                    .unwrap_or_else(|| "application-x-executable".into()),
-                hint: if Some(&id) == default.as_ref() { "default" } else { "" },
-                cmd: Cmd::OpenWith(id.to_string(), p.to_path_buf()),
-            })
-        })
-        .collect();
-    v.sort_by_key(|e| (e.hint != "default", e.label.to_lowercase()));
-    v.dedup_by(|a, b| a.label == b.label);
-    v
+/// A non-selectable section title row.
+fn header_row(text: &str) -> gtk::ListBoxRow {
+    let h = gtk::Label::new(Some(text));
+    h.add_css_class("section-header");
+    h.set_xalign(0.0);
+    h.set_ellipsize(EllipsizeMode::End);
+    let row = gtk::ListBoxRow::new();
+    row.set_child(Some(&h));
+    row.set_activatable(false);
+    row.set_selectable(false);
+    row.set_focusable(false);
+    row
 }
 
-fn icon_image(icon: &str) -> gtk::Image {
-    let img = if let Some(s) = icon.strip_prefix("gicon:") {
-        gio::Icon::for_string(s)
-            .map(|i| gtk::Image::from_gicon(&i))
-            .unwrap_or_else(|_| gtk::Image::from_icon_name("application-x-executable"))
-    } else {
-        gtk::Image::from_icon_name(icon)
-    };
+/// Icon, title, optional subtitle (which then takes the spare width) and a
+/// tag on the right. Used for results and menu entries alike.
+fn row_widget(icon: &str, size: i32, title: &str, subtitle: Option<(&str, EllipsizeMode)>, tag: &str) -> gtk::Widget {
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    b.add_css_class("result");
+    let img = sys::icon_image(icon);
     // Row text sits a little above its box's centre; raise the icon 1px to match.
     img.set_margin_bottom(2);
-    img
-}
-
-fn menu_widget(e: &MenuEntry) -> gtk::Widget {
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    b.add_css_class("result");
-    let img = icon_image(&e.icon);
-    img.set_pixel_size(18);
-    img.set_size_request(24, 24);
-    b.append(&img);
-    let title = gtk::Label::new(Some(&e.label));
-    title.add_css_class("result-title");
-    title.set_xalign(0.0);
-    title.set_hexpand(true);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    b.append(&title);
-    let tag = gtk::Label::new(Some(e.hint));
-    tag.add_css_class("result-tag");
-    b.append(&tag);
-    b.upcast()
-}
-
-fn result_widget(it: &Item) -> gtk::Widget {
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-    b.add_css_class("result");
-    let img = icon_image(&it.icon);
-    img.set_pixel_size(if it.kind == Kind::App { 24 } else { 18 });
+    img.set_pixel_size(size);
     img.set_size_request(24, 24);
     b.append(&img);
 
-    let title = gtk::Label::new(Some(&it.title));
-    title.add_css_class("result-title");
-    title.set_xalign(0.0);
-    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-    b.append(&title);
+    let t = gtk::Label::new(Some(title));
+    t.add_css_class("result-title");
+    t.set_xalign(0.0);
+    t.set_ellipsize(EllipsizeMode::End);
+    t.set_hexpand(subtitle.is_none());
+    b.append(&t);
 
-    let sub = gtk::Label::new(Some(&it.subtitle));
-    sub.add_css_class("result-sub");
-    sub.set_xalign(0.0);
-    sub.set_hexpand(true);
-    sub.set_ellipsize(if it.kind == Kind::File {
-        gtk::pango::EllipsizeMode::Start
-    } else {
-        gtk::pango::EllipsizeMode::End
-    });
-    b.append(&sub);
+    if let Some((text, ellipsize)) = subtitle {
+        let sub = gtk::Label::new(Some(text));
+        sub.add_css_class("result-sub");
+        sub.set_xalign(0.0);
+        sub.set_hexpand(true);
+        sub.set_ellipsize(ellipsize);
+        b.append(&sub);
+    }
 
-    let tag = gtk::Label::new(Some(match it.kind {
-        Kind::Ask => "↵ run",
-        Kind::App => "App",
-        Kind::Setting => "Setting",
-        Kind::Recent => "Task",
-        Kind::File => "File",
-    }));
+    let tag = gtk::Label::new(Some(tag));
     tag.add_css_class("result-tag");
     b.append(&tag);
     b.upcast()
