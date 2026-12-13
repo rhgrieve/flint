@@ -1,85 +1,160 @@
-# Flint
+<div align="center">
 
-A Raycast-style launcher for niri/Wayland that also runs throwaway agent tasks
-(Claude Code, opencode, codex, or any CLI) in a small floating HUD.
+# ⚡ Flint
 
-## Use
+**A keystroke launcher for niri that also runs throwaway AI agent tasks.**
 
-- `Mod+Space`: open the launcher. Type to search apps, files and settings. Enter opens the selection.
-- `Tab`: send the typed text to the agent. A `>` prefix forces agent mode. Long, sentence-like queries put "Ask …" first automatically.
-- `/` or `~/` prefix: whole-disk path search via `plocate`.
-- `Ctrl+Enter`: open the containing folder (files), or resume a recent task in a terminal.
-- `Ctrl+Y`: copy the path or command. `Ctrl+H`: cycle harness. `Esc`: clear, then close.
-- `Ctrl+K`: actions for the selected result (open with, open in terminal, ask the agent about a
-  file, run the agent in a folder, resume/re-run a task, copy...). `Esc` goes back.
-- `~/proj: fix the tests` (or `/abs/path: ...`) runs the task in that folder instead of the workspace.
-- HUD (top right): streams the agent's output. Reply in the box to follow up. `y`/`a`/`n` answer approval prompts.
-  `Mod+Shift+Space` focuses the HUD. `Ctrl+T` opens the session in your terminal. `Esc` dismisses finished cards.
+Search apps, files and settings, or just type a question.<br>
+The answer streams into a small glass card in the corner while you keep working.
 
-## CLI
+![Flint launcher](docs/launcher.jpg)
 
+<sub>Rust · GTK4 · layer-shell · Agent Client Protocol</sub>
+
+</div>
+
+---
+
+## Why
+
+Small computer chores now go through coding agents: *"what's using port 8080?"*,
+*"install the codex CLI and point it at Foundry"*, *"why is my wifi slow?"*. Each one
+becomes a full session in your agent's history, buried among real work.
+
+Flint makes them disposable. Press `Mod+Space`, type, hit `Tab`. The agent runs in
+its own scratch folder, streams into a card, asks for approval if it needs to, and
+disappears when you dismiss it. If a quick task turns into real work, `Ctrl+T` hands
+the session to your terminal.
+
+<div align="center">
+
+![Agent cards](docs/hud.jpg)
+
+</div>
+
+## Features
+
+**Launcher**
+- 🔎 Fuzzy search over apps, files (your home folder plus `plocate` for the whole disk), settings and recent tasks, ranked by how often you pick them
+- 💊 Category pills: type `app:`, `file:`, `setting:`, `task:` or `ask:` to search just that
+- ⌨️ `Ctrl+K` action menu on any result: open with…, open in terminal, copy path, ask an agent about it. Type to filter.
+- ↹ `Tab` completes paths, or sends your text to the agent
+- 🎨 Follows your [Noctalia](https://github.com/noctalia-dev/noctalia-shell) theme live
+
+**Agents**
+- 🤖 Claude Code, Codex, opencode, or any CLI, through the [Agent Client Protocol](https://agentclientprotocol.com) or a raw command
+- 💬 Streaming markdown answers, tool calls one line each, tables that auto-expand
+- ✅ Approve or deny from the card with `y` / `a` / `n`
+- ↩️ Follow up in the reply box, even while it's still working
+- 🖥️ `Ctrl+T` resumes the session in your terminal
+- 🧹 Every task runs in `~/.local/share/flint/workspace`, so your agent's session list stays clean. Prefix a folder (`~/proj: fix the tests`) to run somewhere else.
+- 🧠 Pick a model per harness: `model = "sonnet"` for quick questions
+- 🪟 Cards in the corner or answers inline under the input, your choice
+
+## Keys
+
+| Key | Launcher | Agent card |
+|---|---|---|
+| `Enter` | Open the result | Send the reply |
+| `Tab` | Ask the agent / complete a path | |
+| `Ctrl+Enter` | Open the containing folder · resume a task in the terminal | |
+| `Ctrl+K` | Actions for the result | |
+| `Ctrl+Y` | Copy the path or command | |
+| `Ctrl+H` | Switch harness for this prompt | |
+| `y` `a` `n` | | Allow · always · deny |
+| `Ctrl+C` | | Stop the agent |
+| `Ctrl+E` | | Expand the card |
+| `Ctrl+T` | | Continue in the terminal |
+| `Esc` | Clear, then close | Dismiss |
+
+`Mod+Space` opens the launcher and `Mod+Shift+Space` focuses the cards (you bind both in niri, see below).
+A query starting with `>` always goes to the agent; one starting with `/` or `~/` searches paths.
+
+## Install
+
+Needs Rust, `gtk4` and `gtk4-layer-shell`. `plocate` is optional, for whole-disk search.
+
+```bash
+git clone https://github.com/rhgrieve/flint && cd flint
+cargo build --release
+install -Dm755 target/release/flint ~/.local/bin/flint
 ```
-flint daemon            # runs in the foreground; started at login (see below)
-flint toggle | show [query] | hide | focus-hud
-flint ask "<prompt>"    # start a task from scripts
+
+Then, in your niri config:
+
+```kdl
+spawn-at-startup "flint" "daemon"
+
+binds {
+    Mod+Space       { spawn "flint" "toggle"; }
+    Mod+Shift+Space { spawn "flint" "focus-hud"; }
+}
+
+// Optional: frosted glass behind Flint's panels.
+layer-rule {
+    match namespace="^flint-"
+    background-effect {
+        blur true
+        xray false
+    }
+}
 ```
 
-## Starting at login
+Prefer systemd? Use `contrib/flint.service` instead of `spawn-at-startup` (it needs
+niri started as a systemd session so `WAYLAND_DISPLAY` reaches the user manager):
 
-Pick one of these, not both (a second daemon exits with "another flint daemon
-is already running").
+```bash
+install -Dm644 contrib/flint.service ~/.config/systemd/user/flint.service
+systemctl --user daemon-reload && systemctl --user enable --now flint
+```
 
-- **niri**: add `spawn-at-startup "flint" "daemon"` to `~/.config/niri/config.kdl`.
-  Simplest; the daemon lives and dies with the session.
-- **systemd user service**: `contrib/flint.service` restarts the daemon if it
-  crashes and puts its output in the journal (`journalctl --user -u flint`).
-  It needs niri started as a systemd session (`niri-session`, or niri's
-  `graphical-session.target` integration) so `WAYLAND_DISPLAY` reaches the
-  user manager.
-  ```
-  install -Dm644 contrib/flint.service ~/.config/systemd/user/flint.service
-  systemctl --user daemon-reload && systemctl --user enable --now flint
-  ```
+Only one daemon runs at a time, and any `flint` command starts one if none is running.
 
-Either way, any `flint` command starts a detached daemon itself if none is
-listening on `$XDG_RUNTIME_DIR/flint.sock`. That daemon isn't managed by
-systemd: if you use the unit and a command races it at login (or runs while
-the service is restarting), `systemctl --user restart flint` after stopping
-the stray one (`pkill -f 'flint daemon'`) puts systemd back in charge.
+### Agents
 
-## Config
+Install the ACP adapter for each agent you want:
 
-`~/.config/flint/config.toml` (written on first run). Harnesses use ACP
-(Agent Client Protocol) for streaming, approvals and follow-ups, or `raw` for any
-one-shot CLI. Agent runs happen in `~/.local/share/flint/workspace` (unless you give a folder prefix) so
-they don't clutter your normal session lists. Cards show the elapsed time of the current
-turn; set `agent.auto_dismiss_secs` to clear finished cards after a while (not
-while you're hovering one, typing a reply, or the HUD has focus). History: `~/.local/state/flint/history.jsonl`.
+```bash
+npm i -g @agentclientprotocol/claude-agent-acp   # Claude Code
+npm i -g @agentclientprotocol/codex-acp          # Codex
+# opencode speaks ACP natively: `opencode acp`
+```
 
-Set `agent.display = "inline"` to get answers under the launcher input instead
-of in the HUD: typing follows up, Esc closes, and an answer still running when
-you close the launcher moves to the HUD. Desktop notifications are off by
-default; `agent.notify = true` turns them on.
-Agent stderr logs: `~/.local/state/flint/logs/`.
-An ACP harness can pick its model with `model = "sonnet"` in its `[harness.*]`
-table; ids come from the agent (Claude Code: `sonnet`, `opus`, `haiku`, ...;
-Codex: `gpt-6.2-sol`, ...). If the agent rejects it, the card says so and the
-agent's default is used.
+The default config runs them through `npx`, so a global install is only needed for
+faster starts (then point `command` at `claude-agent-acp` / `codex-acp`).
 
-## Search prefixes
+## Configure
 
-Start a query with `app:`, `file:`, `setting:`, `task:` or `ask:` to search just
-that category; the prefix turns into a pill. Backspace at the start of the query
-turns it back into text. Tab completes a file or folder from a one-word search,
-or the path you're typing. Recent tasks always list last.
+`~/.config/flint/config.toml` is written on first run, with comments. The highlights:
 
-## Noctalia colours
+```toml
+[agent]
+default = "claude"          # harness for the Ask row
+display = "hud"             # or "inline": answers under the launcher input
+auto_dismiss_secs = 0       # clear finished cards after N seconds
+notify = false              # desktop notifications when a task finishes or needs you
 
-With `[ui] theme = "noctalia"` (the default) Flint follows the Noctalia shell's
-palette and switches live when the theme changes; `theme = "default"` keeps the
-built-in colours. Noctalia only writes colours for templates you enable, so add
-Flint's as a user template in Noctalia's main config, `~/.config/noctalia/config.toml`
-(use absolute paths; `$XDG_STATE_HOME` is often unset):
+[harness.claude]
+label = "Claude Code"
+kind = "acp"
+command = ["claude-agent-acp"]
+model = "sonnet"            # any id the agent offers
+terminal_resume = ["claude", "--resume", "{session}"]
+
+[harness.claude-ask]        # same agent, asks before every change
+label = "Claude Code (ask first)"
+kind = "acp"
+command = ["claude-agent-acp"]
+mode = "default"
+```
+
+Any one-shot CLI works as a `raw` harness, with `{prompt}` and `{session}` filled in.
+Extra entries for the settings search go in `[[settings]]` tables.
+
+### Noctalia colours
+
+With `theme = "noctalia"` (the default), Flint follows the shell's palette and
+recolours live. Add Flint's template to `~/.config/noctalia/config.toml`, with absolute paths:
 
 ```toml
 [theme.templates.user.flint]
@@ -87,14 +162,34 @@ input_path = "/path/to/flint/contrib/noctalia/flint.json"
 output_path = "/home/you/.local/state/flint/noctalia-colors.json"
 ```
 
-Noctalia renders it as soon as the config is saved. Until that file
-exists Flint uses its built-in colours. A Noctalia v4 `~/.config/noctalia/colors.json`
-is picked up as well. Status dots keep their meaning: amber needs you, green done,
-the theme's error colour failed. Add `"radius": 12` to the template to set the panel corner radius.
+Until that file exists, Flint uses its built-in dark theme.
 
-## Build
+## CLI
 
+```text
+flint daemon                         run the UI (normally started at login)
+flint toggle | show [query] | hide   control the launcher
+flint focus-hud                      focus the agent cards
+flint ask [--harness NAME] "prompt"  start a task from a script or keybind
 ```
-cargo build --release && install -Dm755 target/release/flint ~/.local/bin/flint
-```
-Needs gtk4 and gtk4-layer-shell.
+
+## How it works
+
+One binary. `flint daemon` owns the GTK4 layer-shell surfaces and listens on
+`$XDG_RUNTIME_DIR/flint.sock`; every other command just sends it a message.
+Agents are child processes speaking JSON-RPC over stdio, each in its own
+process group, so stopping a card or quitting Flint stops everything they started.
+
+| Where | What |
+|---|---|
+| `~/.config/flint/config.toml` | Config |
+| `~/.local/share/flint/workspace` | Default folder for agent tasks |
+| `~/.local/state/flint/history.jsonl` | Task history (recent tasks) |
+| `~/.local/state/flint/logs/` | Agent stderr logs |
+
+## Compatibility
+
+Flint is built and tested on niri. It uses the `wlr-layer-shell` protocol, so it
+should also work on Hyprland, Sway, river, KDE Plasma and COSMIC. GNOME doesn't
+support layer-shell, so Flint won't work properly there. The niri-specific bits (keybinds, the blur rule, a couple of
+settings entries) are optional.
