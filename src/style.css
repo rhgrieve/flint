@@ -1,0 +1,187 @@
+window.flint {
+  background: transparent;
+}
+
+.panel {
+  background: rgba(22, 22, 25, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 14px;
+  color: #ececef;
+}
+
+/* ---------- launcher ---------- */
+
+.query {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  outline: none;
+  font-size: 19px;
+  padding: 16px 18px 14px 6px;
+  color: #f4f4f5;
+  min-height: 28px;
+}
+.query-icon {
+  color: rgba(255, 255, 255, 0.42);
+  margin-left: 18px;
+}
+.divider {
+  background: rgba(255, 255, 255, 0.07);
+  min-height: 1px;
+}
+
+list.results,
+list.results row {
+  background: transparent;
+}
+list.results {
+  padding: 6px;
+}
+list.results row {
+  border-radius: 8px;
+  padding: 0;
+  outline: none;
+}
+list.results row.selected-row {
+  background: rgba(255, 255, 255, 0.09);
+}
+.section-header {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.42);
+  padding: 8px 10px 3px 10px;
+}
+.result {
+  padding: 7px 10px;
+}
+.result-title {
+  font-size: 14px;
+}
+.result-sub {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.45);
+}
+.result-tag {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.38);
+}
+.ask .result-title {
+  color: #a5b4fc;
+}
+.footer {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.4);
+  padding: 8px 16px;
+}
+.harness-pill {
+  font-size: 11px;
+  color: #c7d2fe;
+  background: rgba(129, 140, 248, 0.16);
+  border-radius: 6px;
+  padding: 1px 7px;
+}
+
+/* ---------- HUD ---------- */
+
+.card {
+  background: rgba(22, 22, 25, 0.82);
+}
+.card-head {
+  padding: 10px 10px 8px 12px;
+}
+.card-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+.card-meta {
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.45);
+}
+.dot {
+  min-width: 8px;
+  min-height: 8px;
+  border-radius: 99px;
+  background: #60a5fa;
+}
+.dot.needs-you { background: #fbbf24; }
+.dot.done { background: #34d399; }
+.dot.failed { background: #f87171; }
+
+.log {
+  padding: 2px 12px 8px 12px;
+}
+.msg {
+  font-size: 13px;
+  color: #e4e4e7;
+}
+.user-msg {
+  font-size: 12px;
+  color: #a5b4fc;
+}
+.thought {
+  font-size: 12px;
+  font-style: italic;
+  color: rgba(255, 255, 255, 0.38);
+}
+.tool {
+  font-family: monospace;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.55);
+}
+.tool.completed { color: rgba(167, 243, 208, 0.75); }
+.tool.failed { color: rgba(252, 165, 165, 0.85); }
+.error {
+  font-size: 12px;
+  color: #fca5a5;
+}
+
+.perm {
+  margin: 4px 12px 10px 12px;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(251, 191, 36, 0.12);
+}
+.perm-title {
+  font-size: 12px;
+  color: #fde68a;
+}
+.perm button {
+  font-size: 11px;
+  min-height: 22px;
+  padding: 1px 9px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #f4f4f5;
+  border: none;
+  box-shadow: none;
+}
+.perm button:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.reply {
+  background: rgba(255, 255, 255, 0.05);
+  border: none;
+  border-radius: 7px;
+  box-shadow: none;
+  font-size: 12px;
+  color: #f4f4f5;
+  margin: 0 10px 6px 10px;
+  min-height: 26px;
+}
+.card-foot {
+  font-size: 10px;
+  color: rgba(255, 255, 255, 0.32);
+  padding: 0 12px 8px 12px;
+}
+button.flat-icon {
+  min-height: 20px;
+  min-width: 20px;
+  padding: 0 4px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: rgba(255, 255, 255, 0.5);
+}
+button.flat-icon:hover {
+  color: #fff;
+}

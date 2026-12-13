@@ -1,0 +1,428 @@
+use crate::config::{expand, Config, FilesConfig};
+use crate::history::{self, Entry};
+use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config as MConfig, Matcher, Utf32Str};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Ask,
+    App,
+    Setting,
+    Recent,
+    File,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Ask => "Agent",
+            Kind::App => "Applications",
+            Kind::Setting => "Settings",
+            Kind::Recent => "Recent tasks",
+            Kind::File => "Files",
+        }
+    }
+    fn cap(self) -> usize {
+        match self {
+            Kind::Ask => 1,
+            Kind::App => 5,
+            Kind::Setting => 4,
+            Kind::Recent => 3,
+            Kind::File => 8,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    App(String),
+    Open(PathBuf),
+    Exec(String),
+    Ask(String),
+    Recent(Entry),
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub kind: Kind,
+    pub title: String,
+    pub subtitle: String,
+    /// Themed icon name, or a serialized GIcon for apps (prefixed "gicon:").
+    pub icon: String,
+    pub action: Action,
+    /// Stable key for frecency.
+    pub key: String,
+    pub haystack: String,
+    pub score: u32,
+}
+
+pub struct Section {
+    pub kind: Kind,
+    pub items: Vec<Item>,
+}
+
+pub struct Request {
+    pub seq: u64,
+    pub query: String,
+    pub harness_label: String,
+}
+
+// ---------- frecency ----------
+
+#[derive(Default)]
+pub struct Frecency {
+    map: HashMap<String, (u32, u64)>,
+}
+
+impl Frecency {
+    fn path() -> PathBuf {
+        crate::config::state_dir().join("frecency.json")
+    }
+    pub fn load() -> Self {
+        let map = std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        Self { map }
+    }
+    pub fn record(&mut self, key: &str) {
+        let e = self.map.entry(key.to_string()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 = history::now_ms();
+        if let Ok(s) = serde_json::to_string(&self.map) {
+            let _ = std::fs::write(Self::path(), s);
+        }
+    }
+    /// Roughly "uses per week, decayed".
+    pub fn weight(&self, key: &str) -> f64 {
+        match self.map.get(key) {
+            None => 0.0,
+            Some((count, last)) => {
+                let age_days = (history::now_ms().saturating_sub(*last)) as f64 / 86_400_000.0;
+                *count as f64 / (1.0 + age_days / 7.0)
+            }
+        }
+    }
+}
+
+// ---------- sources ----------
+
+pub fn settings_items(cfg: &Config) -> Vec<Item> {
+    let has = |bin: &str| which(bin);
+    let mut v: Vec<(String, String, String, String)> = Vec::new();
+    let mut push = |name: &str, exec: &str, icon: &str, kw: &str| {
+        v.push((name.into(), exec.into(), icon.into(), kw.into()))
+    };
+    if has("noctalia") {
+        push("Noctalia settings", "noctalia msg settings-toggle", "preferences-system-symbolic", "preferences shell bar theme");
+        push("Control center", "noctalia msg panel-toggle control-center", "preferences-system-symbolic", "wifi wi-fi network bluetooth volume audio brightness");
+        push("Wallpaper", "noctalia msg panel-toggle wallpaper", "preferences-desktop-wallpaper-symbolic", "background");
+        push("Session menu", "noctalia msg panel-toggle session", "system-shutdown-symbolic", "power off reboot restart logout shutdown suspend");
+        push("Lock screen", "noctalia msg session lock", "system-lock-screen-symbolic", "lock");
+    }
+    if has("niri") {
+        push("Turn off monitors", "niri msg action power-off-monitors", "video-display-symbolic", "screen display dpms");
+        push("Keyboard shortcuts", "niri msg action show-hotkey-overlay", "input-keyboard-symbolic", "hotkeys keybinds");
+    }
+    for (bin, name, icon, kw) in [
+        ("nm-connection-editor", "Network connections", "network-wired-symbolic", "wifi ethernet vpn"),
+        ("blueman-manager", "Bluetooth", "bluetooth-symbolic", "bt headphones"),
+        ("pavucontrol", "Sound", "audio-volume-high-symbolic", "audio volume output input mic"),
+        ("nwg-displays", "Displays", "video-display-symbolic", "monitor resolution scale"),
+        ("gnome-control-center", "System settings", "preferences-system-symbolic", "gnome"),
+        ("systemsettings", "System settings", "preferences-system-symbolic", "kde plasma"),
+    ] {
+        if has(bin) {
+            push(name, bin, icon, kw);
+        }
+    }
+    v.push(("Edit Flint config".into(), format!("xdg-open {}", crate::config::config_path().display()), "document-edit-symbolic".into(), "flint launcher preferences harness".into()));
+    for s in &cfg.settings {
+        v.push((
+            s.name.clone(),
+            s.exec.clone(),
+            s.icon.clone().unwrap_or_else(|| "emblem-system-symbolic".into()),
+            s.keywords.clone().unwrap_or_default(),
+        ));
+    }
+    v.into_iter()
+        .map(|(name, exec, icon, kw)| Item {
+            kind: Kind::Setting,
+            haystack: format!("{name} {kw}"),
+            key: format!("setting:{name}"),
+            title: name,
+            subtitle: exec.clone(),
+            icon,
+            action: Action::Exec(exec),
+            score: 0,
+        })
+        .collect()
+}
+
+pub fn which(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+pub struct FileEntry {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+/// Background indexer: walks the configured roots now and every 15 minutes.
+pub fn spawn_file_indexer(cfg: FilesConfig) -> Arc<RwLock<Vec<FileEntry>>> {
+    let index = Arc::new(RwLock::new(Vec::new()));
+    let out = index.clone();
+    std::thread::spawn(move || loop {
+        let mut v = Vec::new();
+        'roots: for root in &cfg.roots {
+            let excl = cfg.exclude.clone();
+            let walker = ignore::WalkBuilder::new(expand(root))
+                .hidden(true)
+                .git_ignore(true)
+                .max_depth(Some(cfg.max_depth))
+                .filter_entry(move |e| {
+                    let n = e.file_name().to_string_lossy();
+                    !excl.iter().any(|x| x == n.as_ref())
+                })
+                .build();
+            for e in walker.flatten() {
+                if e.depth() == 0 {
+                    continue;
+                }
+                v.push(FileEntry {
+                    name: e.file_name().to_string_lossy().into_owned(),
+                    path: e.into_path(),
+                });
+                if v.len() >= cfg.max_entries {
+                    break 'roots;
+                }
+            }
+        }
+        *out.write().unwrap() = v;
+        std::thread::sleep(std::time::Duration::from_secs(15 * 60));
+    });
+    index
+}
+
+// ---------- worker ----------
+
+pub struct Searcher {
+    pub apps: Vec<Item>,
+    pub settings: Vec<Item>,
+    pub files: Arc<RwLock<Vec<FileEntry>>>,
+    pub history: Arc<Mutex<Vec<Entry>>>,
+    pub frecency: Arc<Mutex<Frecency>>,
+    pub auto_promote: bool,
+}
+
+pub fn spawn_worker(
+    s: Searcher,
+    out: async_channel::Sender<(u64, Vec<Section>)>,
+) -> mpsc::Sender<Request> {
+    let (tx, rx) = mpsc::channel::<Request>();
+    std::thread::spawn(move || {
+        let mut matcher = Matcher::new(MConfig::DEFAULT);
+        let mut path_matcher = Matcher::new(MConfig::DEFAULT.match_paths());
+        while let Ok(mut req) = rx.recv() {
+            // Only the newest query matters.
+            while let Ok(r) = rx.try_recv() {
+                req = r;
+            }
+            let res = s.search(&req, &mut matcher, &mut path_matcher);
+            if out.send_blocking((req.seq, res)).is_err() {
+                break;
+            }
+        }
+    });
+    tx
+}
+
+fn recent_item(e: &Entry) -> Item {
+    Item {
+        kind: Kind::Recent,
+        title: e.prompt.lines().next().unwrap_or("").to_string(),
+        subtitle: format!("{} · {}", e.harness, e.status.clone().unwrap_or_default()),
+        icon: "document-open-recent-symbolic".into(),
+        action: Action::Recent(e.clone()),
+        key: format!("recent:{}", e.id),
+        haystack: e.prompt.clone(),
+        score: 0,
+    }
+}
+
+fn file_item(f: &FileEntry, score: u32) -> Item {
+    let home = dirs::home_dir().unwrap_or_default();
+    let parent = f.path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let shown = match parent.strip_prefix(&home) {
+        Ok(rel) if rel.as_os_str().is_empty() => "~".to_string(),
+        Ok(rel) => format!("~/{}", rel.display()),
+        Err(_) => parent.display().to_string(),
+    };
+    let is_dir = f.path.is_dir();
+    Item {
+        kind: Kind::File,
+        title: f.name.clone(),
+        subtitle: shown,
+        icon: if is_dir { "folder-symbolic".into() } else { "text-x-generic-symbolic".into() },
+        action: Action::Open(f.path.clone()),
+        key: format!("file:{}", f.path.display()),
+        haystack: f.name.clone(),
+        score,
+    }
+}
+
+impl Searcher {
+    fn search(&self, req: &Request, m: &mut Matcher, pm: &mut Matcher) -> Vec<Section> {
+        let q = req.query.trim();
+        let frec = self.frecency.lock().unwrap();
+        let history = self.history.lock().unwrap().clone();
+
+        if q.is_empty() {
+            let mut apps = self.apps.clone();
+            apps.sort_by(|a, b| {
+                frec.weight(&b.key)
+                    .partial_cmp(&frec.weight(&a.key))
+                    .unwrap()
+                    .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            });
+            apps.truncate(6);
+            let recents: Vec<Item> = history.iter().take(3).map(recent_item).collect();
+            let mut out = vec![];
+            if !recents.is_empty() {
+                out.push(Section { kind: Kind::Recent, items: recents });
+            }
+            out.push(Section { kind: Kind::App, items: apps });
+            return out;
+        }
+
+        let ask = |text: &str| Item {
+            kind: Kind::Ask,
+            title: format!("Ask {}", req.harness_label),
+            subtitle: text.to_string(),
+            icon: "starred-symbolic".into(),
+            action: Action::Ask(text.to_string()),
+            key: "ask".into(),
+            haystack: String::new(),
+            score: 0,
+        };
+
+        if let Some(rest) = q.strip_prefix('>') {
+            return vec![Section { kind: Kind::Ask, items: vec![ask(rest.trim())] }];
+        }
+
+        // Path mode: "/" or "~/" prefix searches the whole disk via plocate.
+        if q.starts_with('/') || q.starts_with("~/") {
+            let needle = expand(q).display().to_string();
+            let files: Vec<Item> = std::process::Command::new("plocate")
+                .args(["-i", "-l", "40", "--", &needle])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(String::from).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| {
+                    let path = PathBuf::from(&p);
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(p.clone());
+                    file_item(&FileEntry { name, path }, 0)
+                })
+                .collect();
+            let mut out = vec![];
+            if !files.is_empty() {
+                out.push(Section { kind: Kind::File, items: files });
+            }
+            out.push(Section { kind: Kind::Ask, items: vec![ask(q)] });
+            return out;
+        }
+
+        // Short queries are fuzzy; sentences need each word as a substring so
+        // a prompt doesn't fuzzy-match random apps.
+        let pat = if q.split_whitespace().count() >= 3 {
+            Pattern::new(q, CaseMatching::Ignore, Normalization::Smart, AtomKind::Substring)
+        } else {
+            Pattern::parse(q, CaseMatching::Ignore, Normalization::Smart)
+        };
+        let mut buf = Vec::new();
+        let mut score_items = |items: &[Item], kind: Kind, m: &mut Matcher| -> Vec<Item> {
+            let mut v: Vec<Item> = items
+                .iter()
+                .filter_map(|it| {
+                    let s = pat.score(Utf32Str::new(&it.haystack, &mut buf), m)?;
+                    let boost = (frec.weight(&it.key) * 15.0).min(120.0) as u32;
+                    let mut it = it.clone();
+                    it.score = s + boost;
+                    Some(it)
+                })
+                .collect();
+            v.sort_by(|a, b| b.score.cmp(&a.score));
+            v.truncate(kind.cap());
+            v
+        };
+        let apps = score_items(&self.apps, Kind::App, m);
+        let settings = score_items(&self.settings, Kind::Setting, m);
+        let recents_all: Vec<Item> = history.iter().map(recent_item).collect();
+        let recents = score_items(&recents_all, Kind::Recent, m);
+
+        let mut files: Vec<Item> = {
+            let idx = self.files.read().unwrap();
+            let mut scored: Vec<(u32, usize)> = idx
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| {
+                    let s = pat.score(Utf32Str::new(&f.name, &mut buf), pm)?;
+                    // Prefer shallow paths a little.
+                    let depth = f.path.components().count() as u32;
+                    Some((s.saturating_sub(depth), i))
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            scored.truncate(Kind::File.cap() * 3);
+            scored
+                .into_iter()
+                .map(|(s, i)| {
+                    let f = &idx[i];
+                    let key = format!("file:{}", f.path.display());
+                    let boost = (frec.weight(&key) * 15.0).min(120.0) as u32;
+                    file_item(f, s + boost)
+                })
+                .collect()
+        };
+        files.sort_by(|a, b| b.score.cmp(&a.score));
+        files.truncate(Kind::File.cap());
+
+        let mut sections: Vec<Section> = [
+            (Kind::App, apps),
+            (Kind::Setting, settings),
+            (Kind::Recent, recents),
+            (Kind::File, files),
+        ]
+        .into_iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(kind, items)| Section { kind, items })
+        .collect();
+        sections.sort_by(|a, b| {
+            let top = |s: &Section| s.items.first().map(|i| i.score).unwrap_or(0);
+            // Files are noisy: make them win only on clearly better matches.
+            let bias = |s: &Section| if s.kind == Kind::File { 0 } else { 20 };
+            (top(b) + bias(b)).cmp(&(top(a) + bias(a)))
+        });
+
+        let words = q.split_whitespace().count();
+        let ql = q.to_lowercase();
+        let strong_title = sections
+            .iter()
+            .flat_map(|s| s.items.iter())
+            .any(|i| i.kind != Kind::File && i.title.to_lowercase().starts_with(&ql));
+        let promote = self.auto_promote && words >= 4 && !strong_title;
+        let ask_sec = Section { kind: Kind::Ask, items: vec![ask(q)] };
+        if promote || sections.is_empty() {
+            sections.insert(0, ask_sec);
+        } else {
+            sections.push(ask_sec);
+        }
+        sections
+    }
+}

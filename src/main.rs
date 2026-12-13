@@ -1,0 +1,207 @@
+mod agent;
+mod config;
+mod history;
+mod hud;
+mod ipc;
+mod launcher;
+mod search;
+
+use config::Config;
+use gtk::prelude::*;
+use gtk::{gdk, gio, glib};
+use launcher::{Launcher, Mode};
+use search::{Action, Frecency, Item, Kind, Searcher};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+const USAGE: &str = "usage: flint [daemon | toggle | show [query] | hide | focus-hud | ask <prompt>]";
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None | Some("daemon") => run_daemon(),
+        Some("show") if args.len() > 1 => ipc::send(&["show".into(), args[1..].join(" ")]),
+        Some(c @ ("toggle" | "show" | "hide" | "focus-hud")) => ipc::send(&[c.to_string()]),
+        Some("ask") if args.len() > 1 => ipc::send(&["ask".into(), args[1..].join(" ")]),
+        _ => {
+            eprintln!("{USAGE}");
+            std::process::exit(2)
+        }
+    }
+}
+
+fn load_apps() -> Vec<Item> {
+    gio::AppInfo::all()
+        .into_iter()
+        .filter(|a| a.should_show())
+        .filter_map(|a| {
+            let id = a.id()?.to_string();
+            let name = a.display_name().to_string();
+            let mut hay = name.clone();
+            if let Some(d) = a.downcast_ref::<gio_unix::DesktopAppInfo>() {
+                for k in d.keywords().iter() {
+                    hay.push(' ');
+                    hay.push_str(&k);
+                }
+                if let Some(g) = d.generic_name() {
+                    hay.push(' ');
+                    hay.push_str(&g);
+                }
+            }
+            hay.push(' ');
+            if let Some(x) = a.executable() { hay.push_str(&x.display().to_string()); }
+            Some(Item {
+                kind: Kind::App,
+                subtitle: a.description().map(|s| s.to_string()).unwrap_or_default(),
+                icon: a
+                    .icon()
+                    .and_then(|i| IconExt::to_string(&i))
+                    .map(|s| format!("gicon:{s}"))
+                    .unwrap_or_else(|| "application-x-executable".into()),
+                action: Action::App(id.clone()),
+                key: format!("app:{id}"),
+                haystack: hay,
+                title: name,
+                score: 0,
+            })
+        })
+        .collect()
+}
+
+fn run_daemon() -> anyhow::Result<()> {
+    let (ipc_tx, ipc_rx) = async_channel::unbounded::<Vec<String>>();
+    ipc::listen(ipc_tx)?;
+
+    let app = gtk::Application::builder()
+        .application_id("dev.flint.Launcher")
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    let ipc_rx = Rc::new(std::cell::RefCell::new(Some(ipc_rx)));
+    app.connect_activate(move |app| {
+        let Some(rx) = ipc_rx.borrow_mut().take() else { return };
+        build(app, rx);
+    });
+    let _hold = app.hold();
+    app.run_with_args::<&str>(&[]);
+    Ok(())
+}
+
+fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
+    let cfg = Config::load();
+
+    let css = gtk::CssProvider::new();
+    css.load_from_string(include_str!("style.css"));
+    gtk::style_context_add_provider_for_display(
+        &gdk::Display::default().expect("display"),
+        &css,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+
+    let frecency = Arc::new(Mutex::new(Frecency::load()));
+    let history = Arc::new(Mutex::new(history::load()));
+    let (res_tx, res_rx) = async_channel::unbounded();
+    let search_tx = search::spawn_worker(
+        Searcher {
+            apps: load_apps(),
+            settings: search::settings_items(&cfg),
+            files: search::spawn_file_indexer(cfg.files.clone()),
+            history: history.clone(),
+            frecency: frecency.clone(),
+            auto_promote: cfg.agent.auto_promote,
+        },
+        res_tx,
+    );
+
+    let harnesses: Vec<(String, String)> = cfg
+        .harness_order()
+        .into_iter()
+        .map(|n| {
+            let label = cfg.harness[&n].label().to_string();
+            (n, label)
+        })
+        .collect();
+    let launcher = Launcher::new(app, cfg.ui.launcher_margin_top, harnesses, search_tx);
+    let hud = hud::Hud::new(app, cfg.clone());
+
+    {
+        let history = history.clone();
+        hud.set_on_history(move || *history.lock().unwrap() = history::load());
+    }
+
+    {
+        let l = Rc::downgrade(&launcher);
+        let h = Rc::downgrade(&hud);
+        let frecency = frecency.clone();
+        launcher.set_on_activate(move |item, mode, harness| {
+            let (Some(l), Some(h)) = (l.upgrade(), h.upgrade()) else { return };
+            if item.kind != Kind::Ask {
+                frecency.lock().unwrap().record(&item.key);
+            }
+            l.hide();
+            activate(&item, mode, &harness, &h, &l);
+        });
+    }
+
+    let l = Rc::downgrade(&launcher);
+    glib::spawn_future_local(async move {
+        while let Ok((seq, secs)) = res_rx.recv().await {
+            if let Some(l) = l.upgrade() {
+                l.set_results(seq, secs);
+            }
+        }
+    });
+
+    let (l, h) = (launcher.clone(), hud.clone());
+    glib::spawn_future_local(async move {
+        while let Ok(args) = ipc_rx.recv().await {
+            match args.first().map(String::as_str) {
+                Some("toggle") if l.is_visible() => l.hide(),
+                Some("toggle") | Some("show") => l.show(args.get(1).map(String::as_str)),
+                Some("hide") => l.hide(),
+                Some("focus-hud") => h.focus(),
+                Some("ask") => {
+                    if let Some(p) = args.get(1) {
+                        h.start(p.clone(), &l.harness());
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+}
+
+fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, l: &Launcher) {
+    let clipboard = || gdk::Display::default().unwrap().clipboard();
+    match (&item.action, mode) {
+        (Action::App(id), Mode::Copy) => clipboard().set_text(id),
+        (Action::App(id), _) => {
+            if let Some(info) = gio_unix::DesktopAppInfo::new(id) {
+                let ctx = gdk::Display::default().unwrap().app_launch_context();
+                if let Err(e) = info.launch(&[], Some(&ctx)) {
+                    eprintln!("flint: launch {id}: {e}");
+                }
+            }
+        }
+        (Action::Open(p), Mode::Copy) => clipboard().set_text(&p.display().to_string()),
+        (Action::Open(p), Mode::Alt) => {
+            let dir = if p.is_dir() { p.clone() } else { p.parent().map(|x| x.to_path_buf()).unwrap_or_default() };
+            hud::spawn_detached(&["xdg-open".into(), dir.display().to_string()]);
+        }
+        (Action::Open(p), Mode::Primary) => {
+            hud::spawn_detached(&["xdg-open".into(), p.display().to_string()]);
+        }
+        (Action::Exec(cmd), Mode::Copy) => clipboard().set_text(cmd),
+        (Action::Exec(cmd), _) => hud::spawn_detached(&["sh".into(), "-c".into(), cmd.clone()]),
+        (Action::Ask(p), Mode::Copy) => clipboard().set_text(p),
+        (Action::Ask(p), _) => hud.start(p.clone(), harness),
+        (Action::Recent(e), Mode::Copy) => clipboard().set_text(&e.prompt),
+        // Ctrl+Enter on a past task resumes it in a terminal; Enter re-runs it.
+        (Action::Recent(e), Mode::Alt) => {
+            if !hud.resume_entry(e) {
+                hud.start(e.prompt.clone(), &e.harness);
+            }
+        }
+        (Action::Recent(e), Mode::Primary) => hud.start(e.prompt.clone(), &e.harness),
+    }
+    let _ = l;
+}

@@ -1,0 +1,603 @@
+//! The floating top-right window that shows running agent tasks.
+
+use crate::agent::{self, Cmd, Event, PermOption};
+use crate::config::Config;
+use crate::history::{self, Entry};
+use gtk::prelude::*;
+use gtk::{gdk, glib};
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use serde_json::Value;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State {
+    Running,
+    NeedsYou,
+    Done,
+    Failed,
+}
+
+struct Pending {
+    req: Value,
+    options: Vec<PermOption>,
+    widget: gtk::Box,
+}
+
+struct Card {
+    root: gtk::Box,
+    dot: gtk::Box,
+    meta: gtk::Label,
+    log: gtk::Box,
+    scroller: gtk::ScrolledWindow,
+    reply: gtk::Entry,
+    state: Cell<State>,
+    started: Cell<Instant>,
+    text: RefCell<Option<(gtk::Label, String)>>,
+    tools: RefCell<HashMap<String, gtk::Label>>,
+    perms: RefCell<Vec<Pending>>,
+    cmd: agent::Cmds,
+    entry: RefCell<Entry>,
+    title: String,
+}
+
+pub struct Hud {
+    window: gtk::Window,
+    stack: gtk::Box,
+    cards: RefCell<Vec<Rc<Card>>>,
+    cfg: Config,
+    focused: Cell<bool>,
+    /// Called when the run history changes (so the launcher can show it).
+    on_history: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+fn notify(cfg: &Config, title: &str, body: &str) {
+    if !cfg.agent.notify {
+        return;
+    }
+    let (t, b) = (title.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("notify-send")
+            .args(["-a", "Flint", "-i", "starred-symbolic", &t, &b])
+            .status();
+    });
+}
+
+pub fn spawn_detached(argv: &[String]) {
+    if argv.is_empty() {
+        return;
+    }
+    let argv = argv.to_vec();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("setsid")
+            .arg("-f")
+            .args(&argv)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    });
+}
+
+impl Hud {
+    pub fn new(app: &gtk::Application, cfg: Config) -> Rc<Self> {
+        let window = gtk::Window::builder().application(app).css_classes(["flint"]).build();
+        window.init_layer_shell();
+        window.set_namespace(Some("flint-hud"));
+        window.set_layer(Layer::Overlay);
+        window.set_keyboard_mode(KeyboardMode::OnDemand);
+        window.set_anchor(Edge::Top, true);
+        window.set_anchor(Edge::Right, true);
+        window.set_margin(Edge::Top, cfg.ui.hud_margin_top);
+        window.set_margin(Edge::Right, cfg.ui.hud_margin_right);
+
+        let stack = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        stack.set_size_request(400, -1);
+        window.set_child(Some(&stack));
+
+        let this = Rc::new(Self {
+            window,
+            stack,
+            cards: RefCell::new(vec![]),
+            cfg,
+            focused: Cell::new(false),
+            on_history: RefCell::new(None),
+        });
+
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let w = Rc::downgrade(&this);
+        keys.connect_key_pressed(move |_, key, _, state| {
+            let Some(t) = w.upgrade() else { return glib::Propagation::Proceed };
+            t.on_key(key, state)
+        });
+        this.window.add_controller(keys);
+
+        // Elapsed-time ticker.
+        let w = Rc::downgrade(&this);
+        glib::timeout_add_seconds_local(1, move || {
+            let Some(t) = w.upgrade() else { return glib::ControlFlow::Break };
+            for c in t.cards.borrow().iter() {
+                if matches!(c.state.get(), State::Running | State::NeedsYou) {
+                    c.update_meta();
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        this
+    }
+
+    pub fn set_on_history(&self, f: impl Fn() + 'static) {
+        *self.on_history.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn history_changed(&self) {
+        if let Some(f) = self.on_history.borrow().as_ref() {
+            f();
+        }
+    }
+
+    pub fn start(self: &Rc<Self>, prompt: String, harness: &str) {
+        let Some(h) = self.cfg.harness.get(harness).cloned() else {
+            notify(&self.cfg, "Flint", &format!("No harness named {harness}"));
+            return;
+        };
+        let cwd = self.cfg.agent_cwd();
+        let (cmd, events) = agent::start(&h, &cwd, prompt.clone());
+        let entry = Entry {
+            id: history::now_ms(),
+            prompt: prompt.clone(),
+            harness: harness.to_string(),
+            session: None,
+            cwd: cwd.display().to_string(),
+            status: Some("running".into()),
+        };
+        history::append(&entry);
+        self.history_changed();
+        let card = self.build_card(prompt, h.label().to_string(), cmd, entry);
+        self.stack.append(&card.root);
+        self.cards.borrow_mut().push(card.clone());
+        self.window.present();
+        // Don't keep focus: the user keeps working while it runs.
+        self.unfocus();
+
+        let w = Rc::downgrade(self);
+        let c = Rc::downgrade(&card);
+        glib::spawn_future_local(async move {
+            while let Ok(ev) = events.recv().await {
+                let (Some(hud), Some(card)) = (w.upgrade(), c.upgrade()) else { break };
+                hud.handle(&card, ev);
+            }
+        });
+    }
+
+    fn build_card(self: &Rc<Self>, prompt: String, label: String, cmd: agent::Cmds, entry: Entry) -> Rc<Card> {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.add_css_class("panel");
+        root.add_css_class("card");
+
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        head.add_css_class("card-head");
+        let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        dot.add_css_class("dot");
+        dot.set_valign(gtk::Align::Center);
+        let title_text = prompt.lines().next().unwrap_or("").to_string();
+        let title = gtk::Label::new(Some(&title_text));
+        title.add_css_class("card-title");
+        title.set_xalign(0.0);
+        title.set_hexpand(true);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_max_width_chars(36);
+        title.set_tooltip_text(Some(&prompt));
+        let meta = gtk::Label::new(Some(&label));
+        meta.add_css_class("card-meta");
+        let term = gtk::Button::from_icon_name("utilities-terminal-symbolic");
+        term.add_css_class("flat-icon");
+        term.set_tooltip_text(Some("Open in terminal (ctrl+t)"));
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.add_css_class("flat-icon");
+        close.set_tooltip_text(Some("Stop and dismiss (esc)"));
+        head.append(&dot);
+        head.append(&title);
+        head.append(&meta);
+        head.append(&term);
+        head.append(&close);
+
+        let log = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        log.add_css_class("log");
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(340)
+            .propagate_natural_height(true)
+            .child(&log)
+            .build();
+
+        let reply = gtk::Entry::builder()
+            .placeholder_text("Reply or follow up")
+            .css_classes(["reply"])
+            .build();
+        let foot = gtk::Label::new(Some("mod+shift+space focus · ctrl+t terminal · esc dismiss"));
+        foot.add_css_class("card-foot");
+        foot.set_xalign(0.0);
+
+        root.append(&head);
+        root.append(&scroller);
+        root.append(&reply);
+        root.append(&foot);
+
+        let card = Rc::new(Card {
+            root,
+            dot,
+            meta,
+            log,
+            scroller,
+            reply,
+            state: Cell::new(State::Running),
+            started: Cell::new(Instant::now()),
+            text: RefCell::new(None),
+            tools: RefCell::new(HashMap::new()),
+            perms: RefCell::new(vec![]),
+            cmd,
+            entry: RefCell::new(entry),
+            title: title_text,
+        });
+        card.update_meta();
+
+        let (w, c) = (Rc::downgrade(self), Rc::downgrade(&card));
+        close.connect_clicked(move |_| {
+            if let (Some(h), Some(c)) = (w.upgrade(), c.upgrade()) {
+                h.dismiss(&c);
+            }
+        });
+        let (w, c) = (Rc::downgrade(self), Rc::downgrade(&card));
+        term.connect_clicked(move |_| {
+            if let (Some(h), Some(c)) = (w.upgrade(), c.upgrade()) {
+                h.open_terminal(&c);
+            }
+        });
+        let (w, c) = (Rc::downgrade(self), Rc::downgrade(&card));
+        card.reply.connect_activate(move |e| {
+            let text = e.text().trim().to_string();
+            if text.is_empty() {
+                return;
+            }
+            let (Some(h), Some(c)) = (w.upgrade(), c.upgrade()) else { return };
+            e.set_text("");
+            c.push_label(&format!("› {text}"), "user-msg");
+            *c.text.borrow_mut() = None;
+            c.set_state(State::Running);
+            c.started.set(Instant::now());
+            let _ = c.cmd.send_blocking(Cmd::Prompt(text));
+            h.unfocus();
+        });
+        card
+    }
+
+    fn handle(self: &Rc<Self>, c: &Rc<Card>, ev: Event) {
+        match ev {
+            Event::Session(s) => {
+                let mut e = c.entry.borrow_mut();
+                e.session = Some(s);
+                history::append(&e);
+            }
+            Event::Text(t) => c.append_text(&t),
+            Event::Thought(t) => {
+                if !t.trim().is_empty() && c.text.borrow().is_none() {
+                    // Only show a short hint of thinking, not the full stream.
+                    let last = c.log.last_child().and_then(|w| w.downcast::<gtk::Label>().ok());
+                    match last.filter(|l| l.has_css_class("thought")) {
+                        Some(l) => l.set_text("thinking…"),
+                        None => { c.push_label("thinking…", "thought"); }
+                    }
+                }
+            }
+            Event::Tool { id, title, status } => {
+                *c.text.borrow_mut() = None;
+                let l = c.push_label(&format!("▸ {title}"), "tool");
+                l.add_css_class(&status);
+                c.tools.borrow_mut().insert(id, l);
+            }
+            Event::ToolUpdate { id, title, status } => {
+                if let Some(l) = c.tools.borrow().get(&id) {
+                    if let Some(t) = title {
+                        l.set_text(&format!("▸ {t}"));
+                    }
+                    if let Some(s) = status {
+                        for k in ["pending", "in_progress", "completed", "failed"] {
+                            l.remove_css_class(k);
+                        }
+                        l.add_css_class(&s);
+                    }
+                }
+            }
+            Event::Permission { req, title, options } => {
+                *c.text.borrow_mut() = None;
+                self.add_permission(c, req, title, options);
+                c.set_state(State::NeedsYou);
+                notify(&self.cfg, "Flint needs your OK", &c.title);
+            }
+            Event::TurnEnd(reason) => {
+                if c.state.get() != State::Failed {
+                    c.set_state(State::Done);
+                }
+                *c.text.borrow_mut() = None;
+                if reason != "end_turn" && reason != "success" {
+                    c.push_label(&format!("stopped: {reason}"), "card-meta");
+                }
+                self.record_status(c, "done");
+                notify(&self.cfg, "Flint task finished", &c.title);
+                let secs = self.cfg.agent.auto_dismiss_secs;
+                if secs > 0 {
+                    let (w, cc) = (Rc::downgrade(self), Rc::downgrade(c));
+                    glib::timeout_add_seconds_local_once(secs as u32, move || {
+                        if let (Some(h), Some(c)) = (w.upgrade(), cc.upgrade()) {
+                            if c.state.get() == State::Done && c.reply.text().is_empty() && !c.reply.has_focus() {
+                                h.dismiss(&c);
+                            }
+                        }
+                    });
+                }
+            }
+            Event::Error(e) => {
+                *c.text.borrow_mut() = None;
+                c.push_label(&e, "error");
+                c.set_state(State::Failed);
+                self.record_status(c, "failed");
+            }
+            Event::Exited => {
+                if matches!(c.state.get(), State::Running | State::NeedsYou) {
+                    c.push_label("agent process exited", "error");
+                    c.set_state(State::Failed);
+                    self.record_status(c, "failed");
+                }
+            }
+        }
+        c.scroll_to_end();
+    }
+
+    fn record_status(&self, c: &Card, status: &str) {
+        let mut e = c.entry.borrow_mut();
+        e.status = Some(status.into());
+        history::append(&e);
+        drop(e);
+        self.history_changed();
+    }
+
+    fn add_permission(self: &Rc<Self>, c: &Rc<Card>, req: Value, title: String, options: Vec<PermOption>) {
+        let b = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        b.add_css_class("perm");
+        let l = gtk::Label::new(Some(&title));
+        l.add_css_class("perm-title");
+        l.set_xalign(0.0);
+        l.set_wrap(true);
+        l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        b.append(&l);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        for o in &options {
+            let key = match o.kind.as_str() {
+                "allow_once" => "y ",
+                "allow_always" => "a ",
+                "reject_once" => "n ",
+                _ => "",
+            };
+            let btn = gtk::Button::with_label(&format!("{key}{}", o.name));
+            let (w, cc, oid, rq) = (Rc::downgrade(self), Rc::downgrade(c), o.id.clone(), req.clone());
+            btn.connect_clicked(move |_| {
+                if let (Some(h), Some(c)) = (w.upgrade(), cc.upgrade()) {
+                    h.answer(&c, &rq, Some(oid.clone()));
+                }
+            });
+            row.append(&btn);
+        }
+        b.append(&row);
+        // The prompt sits between the log and the reply box.
+        c.root.insert_child_after(&b, Some(&c.scroller));
+        c.perms.borrow_mut().push(Pending { req, options, widget: b });
+    }
+
+    fn answer(&self, c: &Card, req: &Value, option: Option<String>) {
+        let mut perms = c.perms.borrow_mut();
+        if let Some(pos) = perms.iter().position(|p| &p.req == req) {
+            let p = perms.remove(pos);
+            c.root.remove(&p.widget);
+            let chosen = option
+                .as_ref()
+                .and_then(|id| p.options.iter().find(|o| &o.id == id))
+                .map(|o| o.name.clone())
+                .unwrap_or_else(|| "cancelled".into());
+            *c.text.borrow_mut() = None;
+            c.push_label(&format!("  ↳ {chosen}"), "tool");
+        }
+        let empty = perms.is_empty();
+        drop(perms);
+        let _ = c.cmd.send_blocking(Cmd::Permission { req: req.clone(), option });
+        if empty {
+            c.set_state(State::Running);
+            self.unfocus();
+        }
+    }
+
+    fn dismiss(&self, c: &Rc<Card>) {
+        if matches!(c.state.get(), State::Running | State::NeedsYou) {
+            self.record_status(c, "stopped");
+        }
+        let _ = c.cmd.send_blocking(Cmd::Kill);
+        self.stack.remove(&c.root);
+        self.cards.borrow_mut().retain(|x| !Rc::ptr_eq(x, c));
+        self.unfocus();
+        // Remap so the layer surface shrinks to the remaining cards.
+        self.window.set_visible(false);
+        if !self.cards.borrow().is_empty() {
+            self.window.present();
+        }
+    }
+
+    fn open_terminal(&self, c: &Card) {
+        let e = c.entry.borrow();
+        let Some(h) = self.cfg.harness.get(&e.harness) else { return };
+        let Some(sid) = e.session.clone() else {
+            notify(&self.cfg, "Flint", "No session to resume yet");
+            return;
+        };
+        let cwd = std::path::PathBuf::from(&e.cwd);
+        match agent::terminal_argv(&self.cfg.terminal, h, &sid, &cwd) {
+            Some(argv) => {
+                // Stop our copy first so two processes don't drive one session.
+                let _ = c.cmd.send_blocking(Cmd::Kill);
+                spawn_detached(&argv);
+            }
+            None => notify(&self.cfg, "Flint", "This harness has no terminal_resume command"),
+        }
+    }
+
+    /// Resume a past task in a terminal (from the launcher's Recent tasks).
+    pub fn resume_entry(&self, e: &Entry) -> bool {
+        let (Some(h), Some(sid)) = (self.cfg.harness.get(&e.harness), e.session.as_ref()) else {
+            return false;
+        };
+        match agent::terminal_argv(&self.cfg.terminal, h, sid, &std::path::PathBuf::from(&e.cwd)) {
+            Some(argv) => {
+                spawn_detached(&argv);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Mod+Shift+Space: grab the keyboard so you can answer.
+    pub fn focus(&self) {
+        let cards = self.cards.borrow();
+        if cards.is_empty() {
+            return;
+        }
+        self.window.set_keyboard_mode(KeyboardMode::Exclusive);
+        self.window.present();
+        self.focused.set(true);
+        let target = cards
+            .iter()
+            .find(|c| c.state.get() == State::NeedsYou)
+            .or_else(|| cards.last())
+            .unwrap();
+        target.reply.grab_focus();
+    }
+
+    fn unfocus(&self) {
+        if self.focused.replace(false) {
+            self.window.set_keyboard_mode(KeyboardMode::OnDemand);
+        }
+    }
+
+    fn on_key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        // Which card has keyboard focus (or the first one that needs you)?
+        let cards = self.cards.borrow().clone();
+        let focus_card = cards
+            .iter()
+            .find(|c| c.reply.has_focus() || c.reply.is_focus())
+            .or_else(|| cards.iter().find(|c| c.state.get() == State::NeedsYou))
+            .or_else(|| cards.last())
+            .cloned();
+        let Some(c) = focus_card else { return glib::Propagation::Proceed };
+        match key {
+            gdk::Key::Escape => {
+                if self.focused.get() && !c.reply.text().is_empty() {
+                    c.reply.set_text("");
+                } else if matches!(c.state.get(), State::Done | State::Failed) {
+                    self.dismiss(&c);
+                } else {
+                    self.unfocus();
+                }
+            }
+            gdk::Key::t if ctrl => self.open_terminal(&c),
+            gdk::Key::c if ctrl && c.reply.text().is_empty() => {
+                let _ = c.cmd.send_blocking(Cmd::Cancel);
+            }
+            gdk::Key::y | gdk::Key::a | gdk::Key::n if !ctrl && c.reply.text().is_empty() => {
+                let want = match key {
+                    gdk::Key::y => "allow_once",
+                    gdk::Key::a => "allow_always",
+                    _ => "reject_once",
+                };
+                let pick = c.perms.borrow().first().map(|p| {
+                    let opt = p.options.iter().find(|o| o.kind == want).map(|o| o.id.clone());
+                    (p.req.clone(), opt)
+                });
+                match pick {
+                    Some((req, Some(opt))) => self.answer(&c, &req, Some(opt)),
+                    _ => return glib::Propagation::Proceed,
+                }
+            }
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    }
+}
+
+impl Card {
+    fn set_state(&self, s: State) {
+        self.state.set(s);
+        for k in ["needs-you", "done", "failed"] {
+            self.dot.remove_css_class(k);
+        }
+        match s {
+            State::NeedsYou => self.dot.add_css_class("needs-you"),
+            State::Done => self.dot.add_css_class("done"),
+            State::Failed => self.dot.add_css_class("failed"),
+            State::Running => {}
+        }
+        self.update_meta();
+    }
+
+    fn update_meta(&self) {
+        let secs = self.started.get().elapsed().as_secs();
+        let label = self.meta.tooltip_text().map(|s| s.to_string());
+        let harness = label.unwrap_or_else(|| {
+            let t = self.meta.text().to_string();
+            self.meta.set_tooltip_text(Some(&t));
+            t
+        });
+        let state = match self.state.get() {
+            State::Running => format!("{}:{:02}", secs / 60, secs % 60),
+            State::NeedsYou => "needs you".into(),
+            State::Done => "done".into(),
+            State::Failed => "failed".into(),
+        };
+        self.meta.set_text(&format!("{harness} · {state}"));
+    }
+
+    fn push_label(&self, text: &str, class: &str) -> gtk::Label {
+        let l = gtk::Label::new(Some(text));
+        l.add_css_class(class);
+        l.set_xalign(0.0);
+        l.set_wrap(true);
+        l.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        l.set_max_width_chars(48);
+        l.set_selectable(false);
+        self.log.append(&l);
+        l
+    }
+
+    fn append_text(&self, chunk: &str) {
+        let mut cur = self.text.borrow_mut();
+        if cur.is_none() {
+            // Replace a "thinking…" placeholder if it's the last line.
+            if let Some(last) = self.log.last_child().and_then(|w| w.downcast::<gtk::Label>().ok()) {
+                if last.has_css_class("thought") {
+                    self.log.remove(&last);
+                }
+            }
+            let l = self.push_label("", "msg");
+            *cur = Some((l, String::new()));
+        }
+        let (l, s) = cur.as_mut().unwrap();
+        s.push_str(chunk);
+        l.set_text(s.trim_end());
+    }
+
+    fn scroll_to_end(&self) {
+        let adj = self.scroller.vadjustment();
+        glib::idle_add_local_once(move || adj.set_value(adj.upper()));
+    }
+}

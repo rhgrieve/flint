@@ -1,0 +1,250 @@
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+/// Written to ~/.config/flint/config.toml on first run. Kept in sync with the
+/// `Default` impls below (those are the real fallbacks).
+pub const SAMPLE: &str = r#"# Flint config. Every section is optional; missing ones fall back to defaults.
+
+[agent]
+default = "claude"                       # harness used by the Ask row
+cwd = "~/.local/share/flint/workspace"   # where agent runs happen (keeps your session list tidy)
+auto_promote = true                      # long sentence-like queries put Ask at the top
+auto_dismiss_secs = 0                    # 0 = keep finished cards until you close them
+notify = true                            # desktop notification when a task needs you or finishes
+
+[ui]
+launcher_margin_top = 220
+hud_margin_top = 52
+hud_margin_right = 12
+
+# The terminal used for "open in terminal". {cwd} is replaced.
+terminal = ["ghostty", "--working-directory={cwd}", "-e"]
+
+# Harnesses. kind = "acp" speaks the Agent Client Protocol over stdio (streaming,
+# approvals, follow-ups). kind = "raw" runs a one-shot command; {prompt} and {session}
+# are substituted. If you define any [harness.*] table, the built-in set is replaced.
+[harness.claude]
+label = "Claude Code"
+kind = "acp"
+command = ["npx", "-y", "@agentclientprotocol/claude-agent-acp"]
+terminal_resume = ["claude", "--resume", "{session}"]
+
+[harness.opencode]
+label = "opencode"
+kind = "acp"
+command = ["opencode", "acp"]
+terminal_resume = ["opencode", "--session", "{session}"]
+
+[harness.codex]
+label = "Codex"
+kind = "acp"
+command = ["npx", "-y", "@zed-industries/codex-acp"]
+terminal_resume = ["codex", "resume", "{session}"]
+
+[harness.claude-print]
+label = "claude -p"
+kind = "raw"
+format = "claude-stream-json"
+command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "{prompt}"]
+resume_command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--resume", "{session}", "{prompt}"]
+terminal_resume = ["claude", "--resume", "{session}"]
+
+[files]
+roots = ["~"]
+max_depth = 7
+max_entries = 300000
+exclude = ["node_modules", "target", ".git", ".cache", "__pycache__", ".venv", "venv"]
+
+# Extra "settings" entries (named commands). Added to the built-in Noctalia/system ones.
+# [[settings]]
+# name = "Bluetooth"
+# exec = "blueman-manager"
+# icon = "bluetooth-symbolic"
+# keywords = "bt headphones"
+"#;
+
+#[derive(Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct Config {
+    pub agent: AgentConfig,
+    pub ui: UiConfig,
+    pub terminal: Vec<String>,
+    pub harness: BTreeMap<String, Harness>,
+    pub files: FilesConfig,
+    pub settings: Vec<SettingEntry>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct AgentConfig {
+    pub default: String,
+    pub cwd: String,
+    pub auto_promote: bool,
+    pub auto_dismiss_secs: u64,
+    pub notify: bool,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            default: "claude".into(),
+            cwd: "~/.local/share/flint/workspace".into(),
+            auto_promote: true,
+            auto_dismiss_secs: 0,
+            notify: true,
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct UiConfig {
+    pub launcher_margin_top: i32,
+    pub hud_margin_top: i32,
+    pub hud_margin_right: i32,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self { launcher_margin_top: 220, hud_margin_top: 52, hud_margin_right: 12 }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessKind {
+    Acp,
+    Raw,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Harness {
+    #[serde(skip)]
+    pub name: String,
+    pub label: Option<String>,
+    pub kind: HarnessKind,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub resume_command: Option<Vec<String>>,
+    /// raw only: "text" (default) or "claude-stream-json"
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub terminal_resume: Option<Vec<String>>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl Harness {
+    pub fn label(&self) -> &str {
+        self.label.as_deref().unwrap_or(&self.name)
+    }
+}
+
+#[derive(Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct FilesConfig {
+    pub roots: Vec<String>,
+    pub max_depth: usize,
+    pub max_entries: usize,
+    pub exclude: Vec<String>,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            roots: vec!["~".into()],
+            max_depth: 7,
+            max_entries: 300_000,
+            exclude: ["node_modules", "target", ".git", ".cache", "__pycache__", ".venv", "venv"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct SettingEntry {
+    pub name: String,
+    pub exec: String,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub keywords: Option<String>,
+}
+
+pub fn expand(p: &str) -> PathBuf {
+    if p == "~" {
+        return dirs::home_dir().unwrap_or_default();
+    }
+    if let Some(rest) = p.strip_prefix("~/") {
+        return dirs::home_dir().unwrap_or_default().join(rest);
+    }
+    PathBuf::from(p)
+}
+
+pub fn config_path() -> PathBuf {
+    dirs::config_dir().unwrap_or_default().join("flint/config.toml")
+}
+
+pub fn state_dir() -> PathBuf {
+    let d = dirs::state_dir()
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".local/state"))
+        .join("flint");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+impl Config {
+    pub fn load() -> Config {
+        let path = config_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(_) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&path, SAMPLE);
+                SAMPLE.to_string()
+            }
+        };
+        let mut cfg: Config = match toml::from_str(&text) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("flint: config error in {}: {e}; using defaults", path.display());
+                toml::from_str(SAMPLE).expect("sample config parses")
+            }
+        };
+        if cfg.harness.is_empty() {
+            let sample: Config = toml::from_str(SAMPLE).expect("sample config parses");
+            cfg.harness = sample.harness;
+        }
+        if cfg.terminal.is_empty() {
+            cfg.terminal = vec!["ghostty".into(), "--working-directory={cwd}".into(), "-e".into()];
+        }
+        for (name, h) in cfg.harness.iter_mut() {
+            h.name = name.clone();
+        }
+        if !cfg.harness.contains_key(&cfg.agent.default) {
+            if let Some(first) = cfg.harness.keys().next() {
+                cfg.agent.default = first.clone();
+            }
+        }
+        cfg
+    }
+
+    pub fn agent_cwd(&self) -> PathBuf {
+        let p = expand(&self.agent.cwd);
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }
+
+    /// Harness names in a stable order with the default first.
+    pub fn harness_order(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.harness.keys().cloned().collect();
+        v.sort_by_key(|n| (n != &self.agent.default, n.clone()));
+        v
+    }
+}
