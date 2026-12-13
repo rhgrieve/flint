@@ -21,6 +21,7 @@ hud_width = 520                          # card width; ctrl+e toggles the expand
 hud_expanded_width = 900
 hud_max_height = 0                       # output area height in px; 0 = 45% of the screen (80% expanded)
 hud_auto_expand = true                   # expand automatically when the agent prints a table
+theme = "noctalia"                       # "noctalia" follows the shell's colours (see README); "default" = built-in
 
 # The terminal used for "open in terminal". {cwd} is replaced.
 terminal = ["ghostty", "--working-directory={cwd}", "-e"]
@@ -120,6 +121,7 @@ pub struct UiConfig {
     pub hud_expanded_width: i32,
     pub hud_max_height: i32,
     pub hud_auto_expand: bool,
+    pub theme: String,
 }
 
 impl Default for UiConfig {
@@ -132,6 +134,7 @@ impl Default for UiConfig {
             hud_expanded_width: 900,
             hud_max_height: 0,
             hud_auto_expand: true,
+            theme: "noctalia".into(),
         }
     }
 }
