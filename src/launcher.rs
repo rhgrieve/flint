@@ -68,6 +68,15 @@ pub struct Launcher {
     /// Tab send the query to the agent even though it looks like a path.
     force_ask: Cell<bool>,
     pill: gtk::Label,
+    /// "app:", "file:", ... typed at the start become a pill that limits the search.
+    scope: Cell<Option<Kind>>,
+    scope_pill: gtk::Label,
+    /// The query before the last edit, to tell a freshly typed "file:" from
+    /// one you just backspaced into.
+    prev_text: RefCell<String>,
+    /// Set while unscope() rewrites the text: set_text reports an empty
+    /// intermediate state, which mustn't count as typing "file:" afresh.
+    rewriting: Cell<bool>,
     items: RefCell<Vec<Item>>,
     /// list row index -> item index (None for section headers)
     rows: RefCell<Vec<Option<usize>>>,
@@ -114,7 +123,12 @@ impl Launcher {
         pill.add_css_class("harness-pill");
         pill.set_margin_end(16);
         pill.set_valign(gtk::Align::Center);
+        let scope_pill = gtk::Label::new(None);
+        scope_pill.add_css_class("scope-pill");
+        scope_pill.set_valign(gtk::Align::Center);
+        scope_pill.set_visible(false);
         input_row.append(&icon);
+        input_row.append(&scope_pill);
         input_row.append(&entry);
         input_row.append(&pill);
 
@@ -178,6 +192,10 @@ impl Launcher {
             footer,
             force_ask: Cell::new(false),
             pill,
+            scope: Cell::new(None),
+            scope_pill,
+            prev_text: RefCell::new(String::new()),
+            rewriting: Cell::new(false),
             items: RefCell::new(vec![]),
             rows: RefCell::new(vec![]),
             selected: Cell::new(None),
@@ -196,6 +214,10 @@ impl Launcher {
             let w = Rc::downgrade(&this);
             this.entry.connect_changed(move |e| {
                 if let Some(t) = w.upgrade() {
+                    if t.try_scope(&e.text()) {
+                        return; // set_text above already re-ran this handler
+                    }
+                    *t.prev_text.borrow_mut() = e.text().to_string();
                     // Typing returns from the action menu (or an inline
                     // answer) to the results.
                     t.close_menu();
@@ -271,6 +293,8 @@ impl Launcher {
         self.update_pill();
         self.close_menu();
         self.force_ask.set(false);
+        self.set_scope(None);
+        self.prev_text.borrow_mut().clear();
         self.entry.set_text(initial.unwrap_or(""));
         self.query();
         self.window.present();
@@ -285,6 +309,50 @@ impl Launcher {
         if let Some(f) = self.on_hide.borrow().as_ref() {
             f();
         }
+    }
+
+    fn set_scope(&self, k: Option<Kind>) {
+        self.scope.set(k);
+        self.scope_pill.set_visible(k.is_some());
+        if let Some(k) = k {
+            self.scope_pill.set_text(k.prefix());
+        }
+    }
+
+    /// A just-typed "file:" (etc.) at the start becomes the scope pill.
+    /// Returns true if it did (the entry text was replaced).
+    fn try_scope(&self, text: &str) -> bool {
+        if self.rewriting.get() {
+            return false;
+        }
+        // A newly typed prefix replaces any current pill.
+        let Some((word, rest)) = text.split_once(':') else { return false };
+        let Some(kind) = Kind::from_prefix(word) else { return false };
+        if self.prev_text.borrow().starts_with(&format!("{word}:")) {
+            return false; // you backspaced into the pill: leave it as text
+        }
+        self.set_scope(Some(kind));
+        let rest = rest.trim_start().to_string();
+        *self.prev_text.borrow_mut() = rest.clone();
+        self.entry.set_text(&rest);
+        self.entry.set_position(-1);
+        true
+    }
+
+    /// Backspace at the start of the query turns the pill back into text.
+    fn unscope(&self) -> bool {
+        let Some(k) = self.scope.get() else { return false };
+        if self.entry.position() != 0 || self.entry.selection_bounds().is_some() {
+            return false;
+        }
+        let text = format!("{}:{}", k.prefix(), self.entry.text());
+        self.set_scope(None);
+        self.rewriting.set(true);
+        self.entry.set_text(&text);
+        self.rewriting.set(false);
+        *self.prev_text.borrow_mut() = text.clone();
+        self.entry.set_position(k.prefix().len() as i32 + 1);
+        true
     }
 
     pub fn inline_host(&self) -> gtk::Box {
@@ -323,6 +391,7 @@ impl Launcher {
             // ">" makes the search show just the Ask row.
             query: if self.force_ask.get() { format!(">{text}") } else { text },
             harness_label: self.harness_label(),
+            scope: self.scope.get(),
         });
     }
 
@@ -429,15 +498,25 @@ impl Launcher {
         self.fire(it, Mode::Primary);
     }
 
-    /// In path mode, Tab completes to the selected file or folder.
+    /// Tab completes to the selected file or folder: always in path mode, and
+    /// from a one-word search when a file or folder is selected (which then
+    /// switches to path mode). Anything else goes to the agent.
     fn complete_path(&self) -> bool {
         let text = self.entry.text();
-        if !(text.starts_with('/') || text.starts_with("~/")) || crate::search::split_dir_prefix(&text).is_some() {
+        if crate::search::split_dir_prefix(&text).is_some() {
             return false;
         }
-        let Some(it) = self.selected_item() else { return true };
+        let path_mode = text.starts_with('/') || text.starts_with("~/");
+        let one_word = !text.trim().is_empty() && !text.trim().contains(char::is_whitespace);
+        let selected = self.selected_item();
+        let is_path = matches!(selected.as_ref().map(|i| &i.action), Some(crate::search::Action::Open(_)));
+        if !path_mode && !(one_word && is_path) {
+            return false;
+        }
+        let Some(it) = selected else { return true };
         if let crate::search::Action::Open(p) = &it.action {
-            let mut s = if text.starts_with('~') { crate::search::tilde(p) } else { p.display().to_string() };
+            // Keep an absolute path you typed; otherwise use the shorter ~ form.
+            let mut s = if text.starts_with('/') { p.display().to_string() } else { crate::search::tilde(p) };
             if p.is_dir() {
                 s.push('/');
             }
@@ -631,12 +710,16 @@ impl Launcher {
         }
         match key {
             gdk::Key::Escape => {
-                if self.entry.text().is_empty() {
-                    self.hide();
-                } else {
+                if !self.entry.text().is_empty() {
                     self.entry.set_text("");
+                } else if self.scope.get().is_some() {
+                    self.set_scope(None);
+                    self.query();
+                } else {
+                    self.hide();
                 }
             }
+            gdk::Key::BackSpace if self.unscope() => {}
             gdk::Key::Down => self.move_sel(1),
             gdk::Key::Up => self.move_sel(-1),
             gdk::Key::n | gdk::Key::j if ctrl => self.move_sel(1),

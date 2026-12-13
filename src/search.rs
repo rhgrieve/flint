@@ -25,6 +25,34 @@ impl Kind {
             Kind::File => "Files",
         }
     }
+    /// The "file:" style prefix that limits a search to this kind.
+    pub fn from_prefix(word: &str) -> Option<Kind> {
+        match word.to_lowercase().as_str() {
+            "ask" | "agent" => Some(Kind::Ask),
+            "app" | "apps" => Some(Kind::App),
+            "file" | "files" => Some(Kind::File),
+            "task" | "tasks" => Some(Kind::Recent),
+            "setting" | "settings" => Some(Kind::Setting),
+            _ => None,
+        }
+    }
+
+    /// Label for the scope pill.
+    pub fn prefix(self) -> &'static str {
+        match self {
+            Kind::Ask => "ask",
+            Kind::App => "app",
+            Kind::File => "file",
+            Kind::Recent => "task",
+            Kind::Setting => "setting",
+        }
+    }
+
+    /// Cap per section; a scoped search shows more of its one kind.
+    fn cap_scoped(self, scoped: bool) -> usize {
+        if scoped { self.cap() * 3 } else { self.cap() }
+    }
+
     fn cap(self) -> usize {
         match self {
             Kind::Ask => 1,
@@ -68,6 +96,8 @@ pub struct Request {
     pub seq: u64,
     pub query: String,
     pub harness_label: String,
+    /// Limit results to one kind (from an "app:" style prefix).
+    pub scope: Option<Kind>,
 }
 
 // ---------- frecency ----------
@@ -292,6 +322,28 @@ impl Searcher {
         let q = req.query.trim();
         let frec = self.frecency.lock().unwrap();
         let history = self.history.lock().unwrap().clone();
+        let scope = req.scope;
+        let scoped = scope.is_some();
+
+        // An empty scoped search lists that kind.
+        if q.is_empty() && scoped {
+            let items: Vec<Item> = match scope {
+                Some(Kind::App) => {
+                    let mut apps = self.apps.clone();
+                    apps.sort_by(|a, b| {
+                        frec.weight(&b.key)
+                            .partial_cmp(&frec.weight(&a.key))
+                            .unwrap()
+                            .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                    });
+                    apps
+                }
+                Some(Kind::Setting) => self.settings.clone(),
+                Some(Kind::Recent) => history.iter().map(recent_item).collect(),
+                _ => vec![],
+            };
+            return if items.is_empty() { vec![] } else { vec![Section { kind: scope.unwrap(), items }] };
+        }
 
         if q.is_empty() {
             let mut apps = self.apps.clone();
@@ -303,11 +355,10 @@ impl Searcher {
             });
             apps.truncate(6);
             let recents: Vec<Item> = history.iter().take(3).map(recent_item).collect();
-            let mut out = vec![];
+            let mut out = vec![Section { kind: Kind::App, items: apps }];
             if !recents.is_empty() {
                 out.push(Section { kind: Kind::Recent, items: recents });
             }
-            out.push(Section { kind: Kind::App, items: apps });
             return out;
         }
 
@@ -325,6 +376,10 @@ impl Searcher {
             score: 0,
         };
 
+        if scope == Some(Kind::Ask) {
+            return vec![Section { kind: Kind::Ask, items: vec![ask(q)] }];
+        }
+
         if let Some(rest) = q.strip_prefix('>') {
             return vec![Section { kind: Kind::Ask, items: vec![ask(rest.trim())] }];
         }
@@ -336,7 +391,7 @@ impl Searcher {
 
         // Path mode: "/" or "~/" prefix lists that folder like shell completion,
         // falling back to plocate when nothing in the folder matches.
-        if q.starts_with('/') || q.starts_with("~/") {
+        if (q.starts_with('/') || q.starts_with("~/")) && matches!(scope, None | Some(Kind::File)) {
             let mut files = list_dir_prefix(q);
             if files.is_empty() {
                 files = plocate(q);
@@ -345,9 +400,12 @@ impl Searcher {
             if !files.is_empty() {
                 out.push(Section { kind: Kind::File, items: files });
             }
-            out.push(Section { kind: Kind::Ask, items: vec![ask(q)] });
+            if !scoped {
+                out.push(Section { kind: Kind::Ask, items: vec![ask(q)] });
+            }
             return out;
         }
+        let want = |k: Kind| scope.is_none_or(|s| s == k);
 
         // Short queries are fuzzy; sentences need each word as a substring so
         // a prompt doesn't fuzzy-match random apps.
@@ -388,15 +446,19 @@ impl Searcher {
                 .collect();
             v.sort_by(|a, b| b.score.cmp(&a.score));
             drop_weak(&mut v);
-            v.truncate(kind.cap());
+            v.truncate(kind.cap_scoped(scoped));
             v
         };
-        let apps = score_items(&self.apps, Kind::App, m);
-        let settings = score_items(&self.settings, Kind::Setting, m);
-        let recents_all: Vec<Item> = history.iter().map(recent_item).collect();
-        let recents = score_items(&recents_all, Kind::Recent, m);
+        let apps = if want(Kind::App) { score_items(&self.apps, Kind::App, m) } else { vec![] };
+        let settings = if want(Kind::Setting) { score_items(&self.settings, Kind::Setting, m) } else { vec![] };
+        let recents = if want(Kind::Recent) {
+            let all: Vec<Item> = history.iter().map(recent_item).collect();
+            score_items(&all, Kind::Recent, m)
+        } else {
+            vec![]
+        };
 
-        let mut files: Vec<Item> = {
+        let mut files: Vec<Item> = if !want(Kind::File) { vec![] } else {
             let idx = self.files.read().unwrap();
             let mut scored: Vec<(u32, usize)> = idx
                 .iter()
@@ -409,7 +471,7 @@ impl Searcher {
                 })
                 .collect();
             scored.sort_by(|a, b| b.0.cmp(&a.0));
-            scored.truncate(Kind::File.cap() * 3);
+            scored.truncate(Kind::File.cap_scoped(scoped) * 3);
             scored
                 .into_iter()
                 .map(|(s, i)| {
@@ -422,12 +484,11 @@ impl Searcher {
         };
         files.sort_by(|a, b| b.score.cmp(&a.score));
         drop_weak(&mut files);
-        files.truncate(Kind::File.cap());
+        files.truncate(Kind::File.cap_scoped(scoped));
 
         let mut sections: Vec<Section> = [
             (Kind::App, apps),
             (Kind::Setting, settings),
-            (Kind::Recent, recents),
             (Kind::File, files),
         ]
         .into_iter()
@@ -440,6 +501,13 @@ impl Searcher {
             let bias = |s: &Section| if s.kind == Kind::File { 0 } else { 20 };
             (top(b) + bias(b)).cmp(&(top(a) + bias(a)))
         });
+        // Past tasks always come last, however well they match.
+        if !recents.is_empty() {
+            sections.push(Section { kind: Kind::Recent, items: recents });
+        }
+        if scoped {
+            return sections;
+        }
 
         let words = q.split_whitespace().count();
         let ql = q.to_lowercase();

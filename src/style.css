@@ -101,6 +101,15 @@ list.results row.selected-row {
   padding: 1px 7px;
 }
 
+.scope-pill {
+  font-size: 13px;
+  font-weight: 600;
+  color: @flint_accent_fg;
+  background: @flint_accent_bg;
+  border-radius: 6px;
+  padding: 2px 8px;
+}
+
 /* ---------- HUD ---------- */
 
 .card {

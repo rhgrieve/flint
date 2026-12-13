@@ -62,6 +62,13 @@ you close the launcher moves to the HUD. Desktop notifications are off by
 default; `agent.notify = true` turns them on.
 Agent stderr logs: `~/.local/state/flint/logs/`.
 
+## Search prefixes
+
+Start a query with `app:`, `file:`, `setting:`, `task:` or `ask:` to search just
+that category; the prefix turns into a pill. Backspace at the start of the query
+turns it back into text. Tab completes a file or folder from a one-word search,
+or the path you're typing. Recent tasks always list last.
+
 ## Noctalia colours
 
 With `[ui] theme = "noctalia"` (the default) Flint follows the Noctalia shell's
