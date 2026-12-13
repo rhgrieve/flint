@@ -40,22 +40,6 @@ pub fn notify_event(cfg: &Config, title: &str, body: &str) {
     });
 }
 
-pub fn spawn_detached(argv: &[String]) {
-    if argv.is_empty() {
-        return;
-    }
-    let argv = argv.to_vec();
-    std::thread::spawn(move || {
-        let _ = std::process::Command::new("setsid")
-            .arg("-f")
-            .args(&argv)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    });
-}
-
 impl Hud {
     pub fn new(app: &gtk::Application, cfg: Config) -> Rc<Self> {
         let window = gtk::Window::builder().application(app).css_classes(["flint"]).build();
@@ -422,7 +406,7 @@ impl Hud {
                 // drive one session.
                 self.dismiss(c);
                 self.unfocus();
-                spawn_detached(&argv);
+                crate::sys::spawn_detached(&argv);
             }
             None => c.push_error(self, "This harness has no terminal_resume command"),
         }
@@ -435,7 +419,7 @@ impl Hud {
         };
         match agent::terminal_argv(&self.cfg.terminal, h, sid, &std::path::PathBuf::from(&e.cwd)) {
             Some(argv) => {
-                spawn_detached(&argv);
+                crate::sys::spawn_detached(&argv);
                 true
             }
             None => false,
