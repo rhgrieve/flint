@@ -61,6 +61,10 @@ of in the HUD: typing follows up, Esc closes, and an answer still running when
 you close the launcher moves to the HUD. Desktop notifications are off by
 default; `agent.notify = true` turns them on.
 Agent stderr logs: `~/.local/state/flint/logs/`.
+An ACP harness can pick its model with `model = "sonnet"` in its `[harness.*]`
+table; ids come from the agent (Claude Code: `sonnet`, `opus`, `haiku`, ...;
+Codex: `gpt-6.2-sol`, ...). If the agent rejects it, the card says so and the
+agent's default is used.
 
 ## Search prefixes
 

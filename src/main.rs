@@ -115,13 +115,15 @@ fn run_daemon() -> anyhow::Result<()> {
 }
 
 fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
-    let cfg = Config::load();
+    let (cfg, cfg_error) = Config::load();
+    // TODO: show in HUD (load() already printed it to stderr).
+    let _ = cfg_error;
 
     let display = gdk::Display::default().expect("display");
     let css = gtk::CssProvider::new();
     css.load_from_string(include_str!("style.css"));
     gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-    if cfg.ui.theme != "default" {
+    if cfg.ui.theme != config::Theme::Default {
         theme::install(&display);
     }
 
@@ -181,7 +183,7 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
         let h = Rc::downgrade(&hud);
         let frecency = frecency.clone();
         let terminal = cfg.terminal.clone();
-        let inline = cfg.agent.display == "inline";
+        let inline = cfg.agent.display == config::Display::Inline;
         launcher.set_on_activate(move |item, mode, harness| {
             let (Some(l), Some(h)) = (l.upgrade(), h.upgrade()) else { return };
             // Ask and recent-task keys never repeat, so they'd only grow the file.
