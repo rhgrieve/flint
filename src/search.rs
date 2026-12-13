@@ -451,11 +451,14 @@ impl Searcher {
                         pat.score(Utf32Str::new(&it.haystack, &mut buf), m)?
                     } else {
                         match pat.score(Utf32Str::new(&it.title, &mut buf), m) {
-                            Some(t) => t + 40,
+                            // A title starting with the query ("cla" -> Claude) beats one
+                            // matching mid-word.
+                            Some(t) => t + 40 + title_prefix_bonus(&it.title, &ql),
                             None => {
                                 let h = pat.score(Utf32Str::new(&it.haystack, &mut buf), m)?;
-                                // An exact keyword hit ("wifi" -> Control center) counts fully.
-                                if hay.contains(&ql) { h + 40 } else { h / 2 }
+                                // An exact keyword hit ("wifi" -> Control center) ranks high,
+                                // but below a title match ("cla" -> Qtractor's CLAP keyword).
+                                if hay.contains(&ql) { h + 20 } else { h / 2 }
                             }
                         }
                     };
@@ -547,6 +550,19 @@ impl Searcher {
 }
 
 /// Most used first, then by name.
+/// Extra score when the title starts with the query (30) or one of its words
+/// does (15).
+fn title_prefix_bonus(title: &str, ql: &str) -> u32 {
+    let t = title.to_lowercase();
+    if t.starts_with(ql) {
+        30
+    } else if t.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(ql)) {
+        15
+    } else {
+        0
+    }
+}
+
 fn sort_by_frecency(apps: &mut [Item], frec: &Frecency) {
     apps.sort_by(|a, b| {
         frec.weight(&b.key)
@@ -643,6 +659,13 @@ fn plocate(q: &str) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_prefix_bonus_prefers_starts() {
+        assert_eq!(title_prefix_bonus("Claude", "cla"), 30);
+        assert_eq!(title_prefix_bonus("Visual Studio Code", "stu"), 15);
+        assert_eq!(title_prefix_bonus("Qtractor", "cla"), 0);
+    }
 
     #[test]
     fn dir_prefix() {
