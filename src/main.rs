@@ -1,4 +1,5 @@
 mod agent;
+mod card;
 mod config;
 mod history;
 mod hud;
