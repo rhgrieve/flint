@@ -140,13 +140,14 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
         let l = Rc::downgrade(&launcher);
         let h = Rc::downgrade(&hud);
         let frecency = frecency.clone();
+        let terminal = cfg.terminal.clone();
         launcher.set_on_activate(move |item, mode, harness| {
             let (Some(l), Some(h)) = (l.upgrade(), h.upgrade()) else { return };
             if item.kind != Kind::Ask {
                 frecency.lock().unwrap().record(&item.key);
             }
             l.hide();
-            activate(&item, mode, &harness, &h, &l);
+            activate(&item, mode, &harness, &h, &terminal);
         });
     }
 
@@ -179,7 +180,7 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
     });
 }
 
-fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, l: &Launcher) {
+fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, terminal: &[String]) {
     let clipboard = || gdk::Display::default().unwrap().clipboard();
     match (&item.action, mode) {
         (Action::App(id), Mode::Copy) => clipboard().set_text(id),
@@ -194,11 +195,9 @@ fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, l: &Laun
         (Action::Open(p), Mode::Copy) => clipboard().set_text(&p.display().to_string()),
         (Action::Open(p), Mode::Alt) => {
             let dir = if p.is_dir() { p.clone() } else { p.parent().map(|x| x.to_path_buf()).unwrap_or_default() };
-            hud::spawn_detached(&["xdg-open".into(), dir.display().to_string()]);
+            open_path(&dir, terminal);
         }
-        (Action::Open(p), Mode::Primary) => {
-            hud::spawn_detached(&["xdg-open".into(), p.display().to_string()]);
-        }
+        (Action::Open(p), Mode::Primary) => open_path(p, terminal),
         (Action::Exec(cmd), Mode::Copy) => clipboard().set_text(cmd),
         (Action::Exec(cmd), _) => hud::spawn_detached(&["sh".into(), "-c".into(), cmd.clone()]),
         (Action::Ask(p), Mode::Copy) => clipboard().set_text(p),
@@ -212,5 +211,43 @@ fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, l: &Laun
         }
         (Action::Recent(e), Mode::Primary) => hud.start(e.prompt.clone(), &e.harness),
     }
-    let _ = l;
+}
+
+/// Open a file or folder with its default app. xdg-open on a bare compositor
+/// runs terminal apps (micro, nvim, ...) with no terminal, so they exit at
+/// once; Flint starts those inside the configured terminal instead.
+fn open_path(p: &std::path::Path, terminal: &[String]) {
+    let ctype = if p.is_dir() {
+        "inode/directory".to_string()
+    } else {
+        gio::content_type_guess(Some(p), None::<&[u8]>).0.to_string()
+    };
+    if let Some(app) = gio::AppInfo::default_for_type(&ctype, false) {
+        let wants_terminal = app
+            .downcast_ref::<gio_unix::DesktopAppInfo>()
+            .map(|d| d.boolean("Terminal"))
+            .unwrap_or(false);
+        if wants_terminal {
+            if let Some(cmdline) = app.commandline() {
+                let cwd = if p.is_dir() { p.to_path_buf() } else { p.parent().map(|x| x.to_path_buf()).unwrap_or_default() };
+                let cwd = cwd.display().to_string();
+                let mut argv: Vec<String> = terminal.iter().map(|a| a.replace("{cwd}", &cwd)).collect();
+                argv.extend(
+                    cmdline
+                        .to_string_lossy()
+                        .split_whitespace()
+                        .filter(|t| !t.starts_with('%'))
+                        .map(String::from),
+                );
+                argv.push(p.display().to_string());
+                hud::spawn_detached(&argv);
+                return;
+            }
+        }
+        let ctx = gdk::Display::default().unwrap().app_launch_context();
+        if app.launch(&[gio::File::for_path(p)], Some(&ctx)).is_ok() {
+            return;
+        }
+    }
+    hud::spawn_detached(&["xdg-open".into(), p.display().to_string()]);
 }

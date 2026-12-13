@@ -139,7 +139,6 @@ pub fn settings_items(cfg: &Config) -> Vec<Item> {
             push(name, bin, icon, kw);
         }
     }
-    v.push(("Edit Flint config".into(), format!("xdg-open {}", crate::config::config_path().display()), "document-edit-symbolic".into(), "flint launcher preferences harness".into()));
     for s in &cfg.settings {
         v.push((
             s.name.clone(),
@@ -148,7 +147,7 @@ pub fn settings_items(cfg: &Config) -> Vec<Item> {
             s.keywords.clone().unwrap_or_default(),
         ));
     }
-    v.into_iter()
+    let mut items: Vec<Item> = v.into_iter()
         .map(|(name, exec, icon, kw)| Item {
             kind: Kind::Setting,
             haystack: format!("{name} {kw}"),
@@ -159,7 +158,19 @@ pub fn settings_items(cfg: &Config) -> Vec<Item> {
             action: Action::Exec(exec),
             score: 0,
         })
-        .collect()
+        .collect();
+    let cfg_path = crate::config::config_path();
+    items.push(Item {
+        kind: Kind::Setting,
+        title: "Edit Flint config".into(),
+        subtitle: tilde(&cfg_path),
+        icon: "document-edit-symbolic".into(),
+        action: Action::Open(cfg_path),
+        key: "setting:Edit Flint config".into(),
+        haystack: "Edit Flint config flint launcher preferences harness settings".into(),
+        score: 0,
+    });
+    items
 }
 
 pub fn which(bin: &str) -> bool {
