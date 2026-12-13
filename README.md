@@ -29,6 +29,24 @@ one-shot CLI. Agent runs happen in `~/.local/share/flint/workspace` so they don'
 clutter your normal session lists. History: `~/.local/state/flint/history.jsonl`.
 Agent stderr logs: `~/.local/state/flint/logs/`.
 
+## Noctalia colours
+
+With `[ui] theme = "noctalia"` (the default) Flint follows the Noctalia shell's
+palette and switches live when the theme changes; `theme = "default"` keeps the
+built-in colours. Noctalia only writes colours for templates you enable, so add
+Flint's as a user template, e.g. in `~/.config/noctalia/templates.toml`:
+
+```toml
+[theme.templates.user.flint]
+input_path = "/path/to/flint/contrib/noctalia/flint.json"
+output_path = "$XDG_STATE_HOME/flint/noctalia-colors.json"
+```
+
+Then switch theme once (or re-apply templates) to render it. Until that file
+exists Flint uses its built-in colours. A Noctalia v4 `~/.config/noctalia/colors.json`
+is picked up as well. Status dots keep their meaning: amber needs you, green done,
+the theme's error colour failed. Add `"radius": 12` to the template to set the panel corner radius.
+
 ## Build
 
 ```

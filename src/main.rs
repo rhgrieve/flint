@@ -6,6 +6,7 @@ mod ipc;
 mod launcher;
 mod md;
 mod search;
+mod theme;
 
 use config::Config;
 use gtk::prelude::*;
@@ -107,13 +108,13 @@ fn run_daemon() -> anyhow::Result<()> {
 fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
     let cfg = Config::load();
 
+    let display = gdk::Display::default().expect("display");
     let css = gtk::CssProvider::new();
     css.load_from_string(include_str!("style.css"));
-    gtk::style_context_add_provider_for_display(
-        &gdk::Display::default().expect("display"),
-        &css,
-        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
+    gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    if cfg.ui.theme != "default" {
+        theme::install(&display);
+    }
 
     let frecency = Arc::new(Mutex::new(Frecency::load()));
     let history = Arc::new(Mutex::new(history::load()));
