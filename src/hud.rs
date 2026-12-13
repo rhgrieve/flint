@@ -192,7 +192,7 @@ impl Hud {
 
     /// A task that couldn't start: a Failed card saying why, so the error is
     /// seen even with notifications off.
-    fn error_card(self: &Rc<Self>, prompt: &str, harness: &str, msg: &str, inline: bool) {
+    pub fn error_card(self: &Rc<Self>, prompt: &str, harness: &str, msg: &str, inline: bool) {
         let entry = Entry {
             id: history::now_ms(),
             prompt: prompt.to_string(),

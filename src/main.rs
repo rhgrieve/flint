@@ -116,8 +116,6 @@ fn run_daemon() -> anyhow::Result<()> {
 
 fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
     let (cfg, cfg_error) = Config::load();
-    // TODO: show in HUD (load() already printed it to stderr).
-    let _ = cfg_error;
 
     let display = gdk::Display::default().expect("display");
     let css = gtk::CssProvider::new();
@@ -153,6 +151,10 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
         .collect();
     let launcher = Launcher::new(app, cfg.ui.launcher_margin_top, harnesses, search_tx);
     let hud = hud::Hud::new(app, cfg.clone());
+    // A broken config falls back to defaults; say why instead of failing silently.
+    if let Some(err) = &cfg_error {
+        hud.error_card("Flint config", "config", &format!("Couldn't read config.toml, using defaults: {err}"), false);
+    }
 
     {
         let history = history.clone();

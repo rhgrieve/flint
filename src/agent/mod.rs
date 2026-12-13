@@ -170,8 +170,7 @@ fn lines(r: impl Read) -> impl Iterator<Item = String> {
 /// argv to resume a session in a terminal, if the harness knows how.
 pub fn terminal_argv(term: &[String], h: &Harness, session: &str, cwd: &Path) -> Option<Vec<String>> {
     let tpl = h.terminal_resume.as_ref()?;
-    let cwd_s = cwd.display().to_string();
-    let mut v: Vec<String> = term.iter().map(|a| a.replace("{cwd}", &cwd_s)).collect();
+    let mut v = crate::sys::terminal_argv(term, cwd);
     v.extend(tpl.iter().map(|a| a.replace("{session}", session)));
     Some(v)
 }
