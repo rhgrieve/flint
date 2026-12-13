@@ -193,3 +193,7 @@ Flint is built and tested on niri. It uses the `wlr-layer-shell` protocol, so it
 should also work on Hyprland, Sway, river, KDE Plasma and COSMIC. GNOME doesn't
 support layer-shell, so Flint won't work properly there. The niri-specific bits (keybinds, the blur rule, a couple of
 settings entries) are optional.
+
+## License
+
+[MIT](LICENSE)

@@ -2,6 +2,9 @@
 name = "flint"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "A keystroke launcher for niri that also runs throwaway AI agent tasks"
+repository = "https://github.com/rhgrieve/flint"
 
 [dependencies]
 anyhow = "1.0.105"
