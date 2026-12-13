@@ -32,6 +32,7 @@ pub enum Cmd {
     Prefill(String),
 }
 
+#[derive(Clone)]
 struct MenuEntry {
     label: String,
     icon: String,
@@ -42,14 +43,35 @@ struct MenuEntry {
 struct Menu {
     item: Item,
     title: String,
+    /// Every action, and the ones matching what you've typed.
+    all: Vec<MenuEntry>,
     entries: Vec<MenuEntry>,
+    filter: String,
     sel: usize,
     /// Where Esc goes back to ("Open with…" is a second level).
     parent: Option<Box<Menu>>,
 }
 
+impl Menu {
+    fn new(item: Item, title: String, entries: Vec<MenuEntry>, parent: Option<Box<Menu>>) -> Self {
+        Menu { item, title, all: entries.clone(), entries, filter: String::new(), sel: 0, parent }
+    }
+
+    /// Keep the actions whose label contains every typed word.
+    fn refilter(&mut self) {
+        let f = self.filter.to_lowercase();
+        self.entries = self
+            .all
+            .iter()
+            .filter(|e| f.split_whitespace().all(|w| e.label.to_lowercase().contains(w)))
+            .cloned()
+            .collect();
+        self.sel = 0;
+    }
+}
+
 const FOOTER: &str = "↵ open   ⇥ ask / complete   ctrl+↵ folder / terminal   ctrl+y copy   ctrl+k actions   ctrl+h harness   esc close";
-const MENU_FOOTER: &str = "↵ run   ↑↓ move   esc back";
+const MENU_FOOTER: &str = "type to filter   ↵ run   ↑↓ move   esc back";
 const INLINE_FOOTER: &str = "type to follow up   y/a/n answer   ctrl+c stop   ctrl+t terminal   esc close";
 
 pub struct Launcher {
@@ -77,6 +99,8 @@ pub struct Launcher {
     /// Set while unscope() rewrites the text: set_text reports an empty
     /// intermediate state, which mustn't count as typing "file:" afresh.
     rewriting: Cell<bool>,
+    /// Invisible full-screen layer under the launcher that closes it on click.
+    catcher: gtk::Window,
     items: RefCell<Vec<Item>>,
     /// list row index -> item index (None for section headers)
     rows: RefCell<Vec<Option<usize>>>,
@@ -102,6 +126,8 @@ impl Launcher {
         window.init_layer_shell();
         window.set_namespace(Some("flint-launcher"));
         window.set_layer(Layer::Overlay);
+        // Exclusive, so focus-follows-mouse can't move focus away on hover.
+        // Clicks outside close it via the catcher below.
         window.set_keyboard_mode(KeyboardMode::Exclusive);
         window.set_anchor(Edge::Top, true);
         window.set_margin(Edge::Top, margin_top);
@@ -179,6 +205,19 @@ impl Launcher {
         panel.append(&footer);
         window.set_child(Some(&panel));
 
+        // Not "flint-…": that namespace gets the blur layer-rule, which would
+        // blur the whole screen behind this transparent layer.
+        let catcher = gtk::Window::builder().application(app).css_classes(["flint", "catcher"]).build();
+        catcher.init_layer_shell();
+        catcher.set_namespace(Some("flintcatcher"));
+        catcher.set_layer(Layer::Overlay);
+        catcher.set_keyboard_mode(KeyboardMode::None);
+        catcher.set_exclusive_zone(-1);
+        for e in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+            catcher.set_anchor(e, true);
+        }
+        catcher.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
+
         let this = Rc::new(Self {
             window,
             entry,
@@ -196,6 +235,7 @@ impl Launcher {
             scope_pill,
             prev_text: RefCell::new(String::new()),
             rewriting: Cell::new(false),
+            catcher,
             items: RefCell::new(vec![]),
             rows: RefCell::new(vec![]),
             selected: Cell::new(None),
@@ -209,6 +249,20 @@ impl Launcher {
             on_hide: RefCell::new(None),
         });
         this.update_pill();
+
+        // A click anywhere outside the panel closes the launcher. The catcher
+        // is mapped before the launcher on the same layer, so it sits below.
+        {
+            let w = Rc::downgrade(&this);
+            let click = gtk::GestureClick::new();
+            click.set_button(0);
+            click.connect_pressed(move |_, _, _, _| {
+                if let Some(t) = w.upgrade() {
+                    t.hide();
+                }
+            });
+            this.catcher.add_controller(click);
+        }
 
         {
             let w = Rc::downgrade(&this);
@@ -297,6 +351,7 @@ impl Launcher {
         self.prev_text.borrow_mut().clear();
         self.entry.set_text(initial.unwrap_or(""));
         self.query();
+        self.catcher.present();
         self.window.present();
         self.entry.grab_focus();
         self.entry.select_region(-1, -1);
@@ -305,6 +360,7 @@ impl Launcher {
 
     pub fn hide(&self) {
         self.window.set_visible(false);
+        self.catcher.set_visible(false);
         self.show_results();
         if let Some(f) = self.on_hide.borrow().as_ref() {
             f();
@@ -532,12 +588,13 @@ impl Launcher {
         let Some(item) = self.selected_item() else { return };
         let entries = self.menu_entries(&item);
         let title = format!("Actions · {}", if item.title.is_empty() { &item.subtitle } else { &item.title });
-        self.show_menu(Menu { item, title, entries, sel: 0, parent: None });
+        self.show_menu(Menu::new(item, title, entries, None));
     }
 
     fn show_menu(&self, m: Menu) {
         self.menu_list.remove_all();
-        let h = gtk::Label::new(Some(&m.title));
+        let title = if m.filter.is_empty() { m.title.clone() } else { format!("{} · \u{201c}{}\u{201d}", m.title, m.filter) };
+        let h = gtk::Label::new(Some(&title));
         h.add_css_class("section-header");
         h.set_xalign(0.0);
         h.set_ellipsize(gtk::pango::EllipsizeMode::End);
@@ -603,7 +660,7 @@ impl Launcher {
                 }
                 let parent = self.menu.borrow_mut().take().map(Box::new);
                 let title = format!("Open {} with", p.file_name().map(|n| n.to_string_lossy()).unwrap_or_default());
-                self.show_menu(Menu { item, title, entries, sel: 0, parent });
+                self.show_menu(Menu::new(item, title, entries, parent));
             }
             Cmd::Prefill(text) => {
                 self.close_menu();
@@ -637,15 +694,23 @@ impl Launcher {
             Action::Open(p) => {
                 let dir = if p.is_dir() { p.clone() } else { p.parent().map(|x| x.to_path_buf()).unwrap_or_default() };
                 let parent = p.parent().map(|x| x.to_path_buf()).unwrap_or_default();
-                vec![
+                let mut v = vec![
                     e("Open", "document-open-symbolic", "↵", Cmd::Activate(Mode::Primary)),
                     e("Open with…", "view-more-symbolic", "", Cmd::OpenWithMenu(p.clone())),
                     e("Open containing folder", "folder-open-symbolic", if p.is_dir() { "" } else { "ctrl+↵" }, Cmd::Open(parent)),
                     e("Copy path", "edit-copy-symbolic", "ctrl+y", Cmd::Activate(Mode::Copy)),
                     e("Open in terminal", "utilities-terminal-symbolic", "", Cmd::OpenTerminal(dir.clone())),
-                    e("Ask agent about this", "starred-symbolic", "", Cmd::Prefill(format!("{} ", tilde(p)))),
-                    e("Run agent in this folder", "folder-symbolic", "", Cmd::Prefill(format!("{}: ", tilde(&dir)))),
-                ]
+                ];
+                if p.is_dir() {
+                    // Runs inside the folder.
+                    v.push(e("Ask agent in this folder", "starred-symbolic", "", Cmd::Prefill(format!("{}: ", tilde(p)))));
+                } else {
+                    // Runs next to the file, which the prompt names.
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    v.push(e("Ask agent about this", "starred-symbolic", "", Cmd::Prefill(format!("{}: {name} ", tilde(&dir)))));
+                    v.push(e("Run agent in this folder", "folder-symbolic", "", Cmd::Prefill(format!("{}: ", tilde(&dir)))));
+                }
+                v
             }
             Action::App(id) => {
                 let mut v = vec![
@@ -692,7 +757,32 @@ impl Launcher {
             return glib::Propagation::Proceed;
         }
         if self.menu.borrow().is_some() {
+            // Typing filters the actions.
+            let typed = key.to_unicode().filter(|c| !ctrl && !c.is_control());
+            if typed.is_some() || (key == gdk::Key::BackSpace && !ctrl) {
+                let m = self.menu.borrow_mut().take();
+                if let Some(mut m) = m {
+                    match typed {
+                        Some(c) => m.filter.push(c),
+                        None => {
+                            m.filter.pop();
+                        }
+                    }
+                    m.refilter();
+                    self.show_menu(m);
+                }
+                return glib::Propagation::Stop;
+            }
             match key {
+                // Esc clears the filter first, then goes back a level.
+                gdk::Key::Escape if self.menu.borrow().as_ref().is_some_and(|m| !m.filter.is_empty()) => {
+                    let m = self.menu.borrow_mut().take();
+                    if let Some(mut m) = m {
+                        m.filter.clear();
+                        m.refilter();
+                        self.show_menu(m);
+                    }
+                }
                 gdk::Key::Escape => self.menu_back(),
                 gdk::Key::k if ctrl => self.close_menu(),
                 gdk::Key::Down => self.menu_move(1),
@@ -701,10 +791,8 @@ impl Launcher {
                 gdk::Key::p if ctrl => self.menu_move(-1),
                 gdk::Key::Return | gdk::Key::KP_Enter => self.run_menu(),
                 gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {}
-                // Other ctrl keys would act on the hidden results.
-                _ if ctrl => {}
-                // Plain typing edits the query (and closes the menu).
-                _ => return glib::Propagation::Proceed,
+                // Other keys would act on the hidden results.
+                _ => {}
             }
             return glib::Propagation::Stop;
         }

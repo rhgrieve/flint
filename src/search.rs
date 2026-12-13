@@ -3,7 +3,7 @@ use crate::history::{self, Entry};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as MConfig, Matcher, Utf32Str};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -259,6 +259,8 @@ pub struct Searcher {
     pub history: Arc<Mutex<Vec<Entry>>>,
     pub frecency: Arc<Mutex<Frecency>>,
     pub auto_promote: bool,
+    /// The default agent folder; tasks elsewhere show their folder.
+    pub workspace: PathBuf,
 }
 
 pub fn spawn_worker(
@@ -283,11 +285,18 @@ pub fn spawn_worker(
     tx
 }
 
-fn recent_item(e: &Entry) -> Item {
+fn recent_item(e: &Entry, workspace: &Path) -> Item {
+    let cwd = Path::new(&e.cwd);
+    let status = e.status.clone().unwrap_or_default();
+    let subtitle = if cwd == workspace || e.cwd.is_empty() {
+        format!("{} · {status}", e.harness)
+    } else {
+        format!("{} · {} · {status}", e.harness, tilde(cwd))
+    };
     Item {
         kind: Kind::Recent,
         title: e.prompt.lines().next().unwrap_or("").to_string(),
-        subtitle: format!("{} · {}", e.harness, e.status.clone().unwrap_or_default()),
+        subtitle,
         icon: "document-open-recent-symbolic".into(),
         action: Action::Recent(e.clone()),
         key: format!("recent:{}", e.id),
@@ -339,7 +348,7 @@ impl Searcher {
                     apps
                 }
                 Some(Kind::Setting) => self.settings.clone(),
-                Some(Kind::Recent) => history.iter().map(recent_item).collect(),
+                Some(Kind::Recent) => history.iter().map(|e| recent_item(e, &self.workspace)).collect(),
                 _ => vec![],
             };
             return if items.is_empty() { vec![] } else { vec![Section { kind: scope.unwrap(), items }] };
@@ -354,7 +363,7 @@ impl Searcher {
                     .then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))
             });
             apps.truncate(6);
-            let recents: Vec<Item> = history.iter().take(3).map(recent_item).collect();
+            let recents: Vec<Item> = history.iter().take(3).map(|e| recent_item(e, &self.workspace)).collect();
             let mut out = vec![Section { kind: Kind::App, items: apps }];
             if !recents.is_empty() {
                 out.push(Section { kind: Kind::Recent, items: recents });
@@ -452,7 +461,7 @@ impl Searcher {
         let apps = if want(Kind::App) { score_items(&self.apps, Kind::App, m) } else { vec![] };
         let settings = if want(Kind::Setting) { score_items(&self.settings, Kind::Setting, m) } else { vec![] };
         let recents = if want(Kind::Recent) {
-            let all: Vec<Item> = history.iter().map(recent_item).collect();
+            let all: Vec<Item> = history.iter().map(|e| recent_item(e, &self.workspace)).collect();
             score_items(&all, Kind::Recent, m)
         } else {
             vec![]

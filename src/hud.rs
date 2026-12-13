@@ -620,7 +620,9 @@ impl Hud {
             if c.state.get() != State::Done || !c.reply.text().is_empty() {
                 return;
             }
-            if c.hovered.get() || h.focused.get() || h.window.is_active() {
+            // Not window.is_active(): the HUD's layer reports active even when
+            // you haven't focused it. `focused` is set by Mod+Shift+Space.
+            if c.hovered.get() || h.focused.get() {
                 h.schedule_dismiss(&c); // try again later
             } else {
                 h.dismiss(&c);

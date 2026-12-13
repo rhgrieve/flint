@@ -22,6 +22,11 @@
 window.flint {
   background: transparent;
 }
+/* The click-catcher under the launcher: a fully transparent surface gets no
+   clicks, so give it a background you can't see. */
+window.flint.catcher {
+  background: rgba(0, 0, 0, 0.01);
+}
 
 .panel {
   background: @flint_bg;

@@ -127,6 +127,7 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
             history: history.clone(),
             frecency: frecency.clone(),
             auto_promote: cfg.agent.auto_promote,
+            workspace: cfg.agent_cwd(),
         },
         res_tx,
     );
