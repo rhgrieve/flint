@@ -37,6 +37,7 @@ the session to your terminal.
 **Launcher**
 - 🔎 Fuzzy search over apps, files (your home folder plus `plocate` for the whole disk), settings and recent tasks, ranked by how often you pick them
 - 💊 Category pills: type `app:`, `file:`, `setting:`, `task:` or `ask:` to search just that
+- 🌐 `site:github.com` opens a website in your default browser
 - ⌨️ `Ctrl+K` action menu on any result: open with…, open in terminal, copy path, ask an agent about it. Type to filter.
 - ↹ `Tab` completes paths, or sends your text to the agent
 - 🎨 Follows your [Noctalia](https://github.com/noctalia-dev/noctalia-shell) theme live

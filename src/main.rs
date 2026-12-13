@@ -272,6 +272,8 @@ fn activate(item: &Item, mode: Mode, harness: &str, hud: &Rc<hud::Hud>, terminal
         (Action::Exec(cmd), _) => spawn_detached(&["sh".into(), "-c".into(), cmd.clone()]),
         (Action::Ask(p), Mode::Copy) => clipboard().set_text(p),
         (Action::Ask(p), _) => hud.start(p.clone(), harness),
+        (Action::Url(u), Mode::Copy) => clipboard().set_text(u),
+        (Action::Url(u), _) => sys::open_url(u),
         (Action::Recent(e), Mode::Copy) => clipboard().set_text(&e.prompt),
         // Enter re-runs a past task in the folder it ran in. (Ctrl+Enter
         // resumes it; set_on_activate handles that before getting here.)

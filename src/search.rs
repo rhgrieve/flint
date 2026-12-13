@@ -15,6 +15,7 @@ pub enum Kind {
     Setting,
     Recent,
     File,
+    Site,
 }
 
 impl Kind {
@@ -25,6 +26,7 @@ impl Kind {
             Kind::Setting => "Settings",
             Kind::Recent => "Recent tasks",
             Kind::File => "Files",
+            Kind::Site => "Website",
         }
     }
     /// The "file:" style prefix that limits a search to this kind.
@@ -35,6 +37,7 @@ impl Kind {
             "file" | "files" => Some(Kind::File),
             "task" | "tasks" => Some(Kind::Recent),
             "setting" | "settings" => Some(Kind::Setting),
+            "site" | "url" | "web" => Some(Kind::Site),
             _ => None,
         }
     }
@@ -47,6 +50,7 @@ impl Kind {
             Kind::File => "file",
             Kind::Recent => "task",
             Kind::Setting => "setting",
+            Kind::Site => "site",
         }
     }
 
@@ -58,6 +62,7 @@ impl Kind {
             Kind::Setting => "Setting",
             Kind::Recent => "Task",
             Kind::File => "File",
+            Kind::Site => "Website",
         }
     }
 
@@ -73,6 +78,7 @@ impl Kind {
             Kind::Setting => 4,
             Kind::Recent => 3,
             Kind::File => 8,
+            Kind::Site => 1,
         }
     }
 }
@@ -84,6 +90,8 @@ pub enum Action {
     Exec(String),
     Ask(String),
     Recent(Entry),
+    /// A web address, opened in the default browser.
+    Url(String),
 }
 
 #[derive(Clone, Debug)]
@@ -368,6 +376,14 @@ impl Searcher {
         let scope = req.scope;
         let scoped = scope.is_some();
 
+        // "site:github.com" opens the address in the default browser.
+        if scope == Some(Kind::Site) {
+            return match to_url(q) {
+                Some(url) => vec![Section { kind: Kind::Site, items: vec![site_item(&url)] }],
+                None => vec![],
+            };
+        }
+
         // An empty scoped search lists that kind.
         if q.is_empty() && scoped {
             let items: Vec<Item> = match scope {
@@ -563,6 +579,34 @@ fn title_prefix_bonus(title: &str, ql: &str) -> u32 {
     }
 }
 
+/// A typed web address as a URL: "github.com/x" -> "https://github.com/x".
+/// None for an empty query or one with spaces (not an address).
+pub fn to_url(q: &str) -> Option<String> {
+    let q = q.trim();
+    if q.is_empty() || q.contains(char::is_whitespace) {
+        return None;
+    }
+    if q.contains("://") {
+        Some(q.to_string())
+    } else {
+        Some(format!("https://{q}"))
+    }
+}
+
+fn site_item(url: &str) -> Item {
+    let shown = url.strip_prefix("https://").unwrap_or(url);
+    Item {
+        kind: Kind::Site,
+        title: format!("Open {}", shown.trim_end_matches('/')),
+        subtitle: url.to_string(),
+        icon: "web-browser-symbolic".into(),
+        action: Action::Url(url.to_string()),
+        key: format!("site:{shown}"),
+        haystack: url.to_string(),
+        score: 0,
+    }
+}
+
 fn sort_by_frecency(apps: &mut [Item], frec: &Frecency) {
     apps.sort_by(|a, b| {
         frec.weight(&b.key)
@@ -665,6 +709,15 @@ mod tests {
         assert_eq!(title_prefix_bonus("Claude", "cla"), 30);
         assert_eq!(title_prefix_bonus("Visual Studio Code", "stu"), 15);
         assert_eq!(title_prefix_bonus("Qtractor", "cla"), 0);
+    }
+
+    #[test]
+    fn site_urls() {
+        assert_eq!(to_url("github.com").as_deref(), Some("https://github.com"));
+        assert_eq!(to_url(" github.com/rhgrieve/flint ").as_deref(), Some("https://github.com/rhgrieve/flint"));
+        assert_eq!(to_url("http://localhost:8080").as_deref(), Some("http://localhost:8080"));
+        assert_eq!(to_url(""), None);
+        assert_eq!(to_url("two words"), None);
     }
 
     #[test]

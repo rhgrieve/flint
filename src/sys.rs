@@ -88,6 +88,13 @@ pub fn content_type(p: &Path) -> String {
 /// Open a file or folder with its default app. xdg-open on a bare compositor
 /// runs terminal apps (micro, nvim, ...) with no terminal, so they exit at
 /// once; Flint starts those inside the configured terminal instead.
+/// Open a web address with the default browser (xdg-open if GIO can't).
+pub fn open_url(url: &str) {
+    if gio::AppInfo::launch_default_for_uri(url, None::<&gio::AppLaunchContext>).is_err() {
+        spawn_detached(&["xdg-open".into(), url.to_string()]);
+    }
+}
+
 pub fn open_path(p: &Path, terminal: &[String]) {
     if let Some(app) = gio::AppInfo::default_for_type(&content_type(p), false)
         && open_with(&app, p, terminal)

@@ -111,6 +111,10 @@ pub fn menu_entries(it: &Item, harness_label: &str) -> Vec<MenuEntry> {
             e("Run", "system-run-symbolic", "↵", Activate(Mode::Primary)),
             e("Copy command", "edit-copy-symbolic", "ctrl+y", Activate(Mode::Copy)),
         ],
+        Action::Url(_) => vec![
+            e("Open in browser", "web-browser-symbolic", "↵", Activate(Mode::Primary)),
+            e("Copy address", "edit-copy-symbolic", "ctrl+y", Activate(Mode::Copy)),
+        ],
         Action::Ask(_) => vec![
             e(&format!("Ask {harness_label}"), "starred-symbolic", "↵", Activate(Mode::Primary)),
             e("Copy prompt", "edit-copy-symbolic", "ctrl+y", Activate(Mode::Copy)),
