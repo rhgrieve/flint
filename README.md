@@ -55,6 +55,11 @@ one-shot CLI. Agent runs happen in `~/.local/share/flint/workspace` (unless you 
 they don't clutter your normal session lists. Cards show the elapsed time of the current
 turn; set `agent.auto_dismiss_secs` to clear finished cards after a while (not
 while you're hovering one, typing a reply, or the HUD has focus). History: `~/.local/state/flint/history.jsonl`.
+
+Set `agent.display = "inline"` to get answers under the launcher input instead
+of in the HUD: typing follows up, Esc closes, and an answer still running when
+you close the launcher moves to the HUD. Desktop notifications are off by
+default; `agent.notify = true` turns them on.
 Agent stderr logs: `~/.local/state/flint/logs/`.
 
 ## Noctalia colours

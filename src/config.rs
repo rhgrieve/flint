@@ -11,7 +11,8 @@ default = "claude"                       # harness used by the Ask row
 cwd = "~/.local/share/flint/workspace"   # where agent runs happen (keeps your session list tidy)
 auto_promote = true                      # long sentence-like queries put Ask at the top
 auto_dismiss_secs = 0                    # 0 = keep finished cards until you close them
-notify = true                            # desktop notification when a task needs you or finishes
+notify = false                           # desktop notification when a task needs you, finishes or fails
+display = "hud"                          # "hud" = cards top-right; "inline" = answer under the launcher input
 
 [ui]
 launcher_margin_top = 220
@@ -97,6 +98,8 @@ pub struct AgentConfig {
     pub auto_promote: bool,
     pub auto_dismiss_secs: u64,
     pub notify: bool,
+    /// "hud" (top-right cards) or "inline" (answer under the launcher input).
+    pub display: String,
 }
 
 impl Default for AgentConfig {
@@ -106,7 +109,8 @@ impl Default for AgentConfig {
             cwd: "~/.local/share/flint/workspace".into(),
             auto_promote: true,
             auto_dismiss_secs: 0,
-            notify: true,
+            notify: false,
+            display: "hud".into(),
         }
     }
 }

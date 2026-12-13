@@ -146,16 +146,42 @@ fn build(app: &gtk::Application, ipc_rx: async_channel::Receiver<Vec<String>>) {
         let history = history.clone();
         hud.set_on_history(move || *history.lock().unwrap() = history::load());
     }
+    {
+        let l = Rc::downgrade(&launcher);
+        hud.set_inline_host(launcher.inline_host(), move || {
+            if let Some(l) = l.upgrade() {
+                l.show_results();
+            }
+        });
+        let h = Rc::downgrade(&hud);
+        launcher.set_on_inline_key(move |k, s| match h.upgrade() {
+            Some(h) => h.inline_key(k, s),
+            None => glib::Propagation::Proceed,
+        });
+        let h = Rc::downgrade(&hud);
+        launcher.set_on_hide(move || {
+            if let Some(h) = h.upgrade() {
+                h.release_inline();
+            }
+        });
+    }
 
     {
         let l = Rc::downgrade(&launcher);
         let h = Rc::downgrade(&hud);
         let frecency = frecency.clone();
         let terminal = cfg.terminal.clone();
+        let inline = cfg.agent.display == "inline";
         launcher.set_on_activate(move |item, mode, harness| {
             let (Some(l), Some(h)) = (l.upgrade(), h.upgrade()) else { return };
             if item.kind != Kind::Ask {
                 frecency.lock().unwrap().record(&item.key);
+            }
+            // display = "inline": the answer shows under the input instead.
+            if let (true, Action::Ask(p), Mode::Primary) = (inline, &item.action, mode) {
+                l.show_inline();
+                h.start_inline(p.clone(), &harness);
+                return;
             }
             l.hide();
             activate(&item, mode, &harness, &h, &terminal);

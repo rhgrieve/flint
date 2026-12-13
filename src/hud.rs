@@ -36,6 +36,8 @@ struct Card {
     scroller: gtk::ScrolledWindow,
     reply: gtk::Entry,
     state: Cell<State>,
+    /// Shown inside the launcher rather than in the HUD window.
+    inline: Cell<bool>,
     /// Harness label shown in the meta line.
     label: String,
     /// When the current turn started, and how long it took once it ended.
@@ -69,6 +71,9 @@ pub struct Hud {
     relayout_pending: Cell<bool>,
     /// Called when the run history changes (so the launcher can show it).
     on_history: RefCell<Option<Box<dyn Fn()>>>,
+    /// The launcher's inline area, and what to call when it empties.
+    inline_host: RefCell<Option<gtk::Box>>,
+    on_inline_empty: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 fn notify(cfg: &Config, title: &str, body: &str) {
@@ -135,6 +140,8 @@ impl Hud {
             sizes,
             relayout_pending: Cell::new(false),
             on_history: RefCell::new(None),
+            inline_host: RefCell::new(None),
+            on_inline_empty: RefCell::new(None),
         });
 
         let keys = gtk::EventControllerKey::new();
@@ -165,6 +172,20 @@ impl Hud {
     /// Start a task in `cwd` (falls back to the agent workspace). A
     /// "~/proj: ..." prefix on the prompt wins over both.
     pub fn start_in(self: &Rc<Self>, prompt: String, harness: &str, cwd: Option<std::path::PathBuf>) {
+        self.launch(prompt, harness, cwd, false);
+    }
+
+    /// Start a task in the launcher's inline area (display = "inline").
+    pub fn start_inline(self: &Rc<Self>, prompt: String, harness: &str) {
+        self.launch(prompt, harness, None, true);
+    }
+
+    pub fn set_inline_host(&self, host: gtk::Box, on_empty: impl Fn() + 'static) {
+        *self.inline_host.borrow_mut() = Some(host);
+        *self.on_inline_empty.borrow_mut() = Some(Box::new(on_empty));
+    }
+
+    fn launch(self: &Rc<Self>, prompt: String, harness: &str, cwd: Option<std::path::PathBuf>, inline: bool) {
         let Some(h) = self.cfg.harness.get(harness).cloned() else {
             notify(&self.cfg, "Flint", &format!("No harness named {harness}"));
             return;
@@ -188,15 +209,36 @@ impl Hud {
         let label = if cwd == default {
             h.label().to_string()
         } else {
-            format!("{} · {}", h.label(), crate::search::tilde(&cwd))
+            // Just the folder's name; the full path is in the tooltip.
+            let name = cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
+            format!("{} · {name}", h.label())
         };
         let card = self.build_card(prompt, label, cmd, entry);
-        self.stack.append(&card.root);
         self.cards.borrow_mut().push(card.clone());
-        self.window.present();
-        self.relayout();
-        // Don't keep focus: the user keeps working while it runs.
-        self.unfocus();
+        let host = self.inline_host.borrow().clone().filter(|_| inline);
+        if let Some(host) = host {
+            // Previous inline answers make way for this one.
+            let old: Vec<_> = self.cards.borrow().iter().filter(|c| c.inline.get()).cloned().collect();
+            for c in old {
+                self.release(&c);
+            }
+            card.inline.set(true);
+            card.root.set_size_request(-1, -1);
+            card.root.add_css_class("inline");
+            // The launcher's footer has the keys; the card's HUD hints don't apply.
+            if let Some(foot) = card.root.last_child() {
+                foot.set_visible(false);
+            }
+            host.append(&card.root);
+            // Typing goes straight to a follow-up.
+            card.reply.grab_focus();
+        } else {
+            self.stack.append(&card.root);
+            self.window.present();
+            self.relayout();
+            // Don't keep focus: the user keeps working while it runs.
+            self.unfocus();
+        }
 
         let w = Rc::downgrade(self);
         let c = Rc::downgrade(&card);
@@ -231,6 +273,7 @@ impl Hud {
         // A long folder in the meta shouldn't push the buttons off the card.
         meta.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         meta.set_max_width_chars(34);
+        meta.set_tooltip_text(Some(&entry.cwd.replace(&dirs::home_dir().unwrap_or_default().display().to_string(), "~")));
         let expand_btn = gtk::Button::from_icon_name("view-fullscreen-symbolic");
         expand_btn.add_css_class("flat-icon");
         expand_btn.add_css_class("small-icon");
@@ -283,6 +326,7 @@ impl Hud {
             scroller,
             reply,
             state: Cell::new(State::Running),
+            inline: Cell::new(false),
             label,
             started: Cell::new(Instant::now()),
             took: Cell::new(0),
@@ -547,6 +591,9 @@ impl Hud {
     }
 
     fn set_expanded(self: &Rc<Self>, c: &Card, on: bool) {
+        if c.inline.get() {
+            return; // the launcher sets the width
+        }
         c.expanded.set(on);
         let (w, h) = self.sizes[on as usize];
         c.root.set_size_request(w, -1);
@@ -591,13 +638,61 @@ impl Hud {
             id.remove();
         }
         let _ = c.cmd.send_blocking(Cmd::Kill);
-        self.stack.remove(&c.root);
         self.cards.borrow_mut().retain(|x| !Rc::ptr_eq(x, c));
+        if c.inline.get() {
+            if let Some(host) = self.inline_host.borrow().as_ref() {
+                host.remove(&c.root);
+            }
+            if let Some(f) = self.on_inline_empty.borrow().as_ref() {
+                f();
+            }
+            return;
+        }
+        self.stack.remove(&c.root);
         self.unfocus();
-        if self.cards.borrow().is_empty() {
+        if self.cards.borrow().iter().all(|c| c.inline.get()) {
             self.window.set_visible(false);
         } else {
             self.relayout();
+        }
+    }
+
+    /// The launcher is closing: finished inline answers go with it, running
+    /// ones move to the HUD so they aren't lost.
+    pub fn release_inline(self: &Rc<Self>) {
+        let inline: Vec<_> = self.cards.borrow().iter().filter(|c| c.inline.get()).cloned().collect();
+        for c in inline {
+            self.release(&c);
+        }
+    }
+
+    fn release(self: &Rc<Self>, c: &Rc<Card>) {
+        if matches!(c.state.get(), State::Done | State::Failed | State::Stopped) {
+            self.dismiss(c);
+            return;
+        }
+        if let Some(host) = self.inline_host.borrow().as_ref() {
+            host.remove(&c.root);
+        }
+        c.inline.set(false);
+        c.root.remove_css_class("inline");
+        if let Some(foot) = c.root.last_child() {
+            foot.set_visible(true);
+        }
+        c.root.set_size_request(self.sizes[0].0, -1);
+        self.stack.append(&c.root);
+        GtkWindowExt::set_focus(&self.window, None::<&gtk::Widget>);
+        self.window.present();
+        self.relayout();
+        self.unfocus();
+    }
+
+    /// Keys pressed in the launcher while an inline answer is showing.
+    pub fn inline_key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+        let c = self.cards.borrow().iter().rev().find(|c| c.inline.get()).cloned();
+        match c {
+            Some(c) => self.card_key(&c, key, state),
+            None => glib::Propagation::Proceed,
         }
     }
 
@@ -658,7 +753,7 @@ impl Hud {
 
     /// Mod+Shift+Space: grab the keyboard so you can answer.
     pub fn focus(&self) {
-        let cards = self.cards.borrow();
+        let cards: Vec<_> = self.cards.borrow().iter().filter(|c| !c.inline.get()).cloned().collect();
         if cards.is_empty() {
             return;
         }
@@ -680,9 +775,8 @@ impl Hud {
     }
 
     fn on_key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
-        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
         // Which card has keyboard focus (or the first one that needs you)?
-        let cards = self.cards.borrow().clone();
+        let cards: Vec<_> = self.cards.borrow().iter().filter(|c| !c.inline.get()).cloned().collect();
         let focus_card = cards
             .iter()
             .find(|c| c.reply.has_focus() || c.reply.is_focus())
@@ -690,6 +784,12 @@ impl Hud {
             .or_else(|| cards.last())
             .cloned();
         let Some(c) = focus_card else { return glib::Propagation::Proceed };
+        self.card_key(&c, key, state)
+    }
+
+    fn card_key(self: &Rc<Self>, c: &Rc<Card>, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        let c = c.clone();
         match key {
             gdk::Key::Escape => {
                 if self.focused.get() && !c.reply.text().is_empty() {

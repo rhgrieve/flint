@@ -50,6 +50,7 @@ struct Menu {
 
 const FOOTER: &str = "↵ open   ⇥ ask / complete   ctrl+↵ folder / terminal   ctrl+y copy   ctrl+k actions   ctrl+h harness   esc close";
 const MENU_FOOTER: &str = "↵ run   ↑↓ move   esc back";
+const INLINE_FOOTER: &str = "type to follow up   y/a/n answer   ctrl+c stop   ctrl+t terminal   esc close";
 
 pub struct Launcher {
     pub window: gtk::Window,
@@ -60,6 +61,8 @@ pub struct Launcher {
     menu_list: gtk::ListBox,
     menu_scroller: gtk::ScrolledWindow,
     menu: RefCell<Option<Menu>>,
+    /// Where inline answers (display = "inline") are shown.
+    inline_box: gtk::Box,
     footer: gtk::Label,
     /// Set by "Ask agent about this" / "Run agent in this folder": Enter and
     /// Tab send the query to the agent even though it looks like a path.
@@ -75,6 +78,8 @@ pub struct Launcher {
     search_tx: mpsc::Sender<Request>,
     on_activate: RefCell<Option<Box<dyn Fn(Item, Mode, String)>>>,
     on_command: RefCell<Option<Box<dyn Fn(Cmd)>>>,
+    on_inline_key: RefCell<Option<Box<dyn Fn(gdk::Key, gdk::ModifierType) -> glib::Propagation>>>,
+    on_hide: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl Launcher {
@@ -136,6 +141,14 @@ impl Launcher {
         let stack = gtk::Stack::new();
         stack.add_named(&scroller, Some("results"));
         stack.add_named(&menu_scroller, Some("menu"));
+        let inline_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        inline_box.add_css_class("inline-host");
+        let inline_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&inline_box)
+            .build();
+        stack.add_named(&inline_scroller, Some("inline"));
 
         let div1 = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         div1.add_css_class("divider");
@@ -161,6 +174,7 @@ impl Launcher {
             menu_list,
             menu_scroller,
             menu: RefCell::new(None),
+            inline_box,
             footer,
             force_ask: Cell::new(false),
             pill,
@@ -173,6 +187,8 @@ impl Launcher {
             search_tx,
             on_activate: RefCell::new(None),
             on_command: RefCell::new(None),
+            on_inline_key: RefCell::new(None),
+            on_hide: RefCell::new(None),
         });
         this.update_pill();
 
@@ -180,8 +196,12 @@ impl Launcher {
             let w = Rc::downgrade(&this);
             this.entry.connect_changed(move |e| {
                 if let Some(t) = w.upgrade() {
-                    // Typing returns from the action menu to the results.
+                    // Typing returns from the action menu (or an inline
+                    // answer) to the results.
                     t.close_menu();
+                    if !e.text().is_empty() && t.stack.visible_child_name().as_deref() == Some("inline") {
+                        t.show_results();
+                    }
                     if e.text().is_empty() {
                         t.force_ask.set(false);
                     }
@@ -261,6 +281,37 @@ impl Launcher {
 
     pub fn hide(&self) {
         self.window.set_visible(false);
+        self.show_results();
+        if let Some(f) = self.on_hide.borrow().as_ref() {
+            f();
+        }
+    }
+
+    pub fn inline_host(&self) -> gtk::Box {
+        self.inline_box.clone()
+    }
+
+    /// Swap the results for the inline answer area.
+    pub fn show_inline(&self) {
+        self.close_menu();
+        self.entry.set_text("");
+        self.stack.set_visible_child_name("inline");
+        self.footer.set_text(INLINE_FOOTER);
+    }
+
+    pub fn show_results(&self) {
+        if self.stack.visible_child_name().as_deref() == Some("inline") {
+            self.stack.set_visible_child_name("results");
+            self.footer.set_text(FOOTER);
+        }
+    }
+
+    pub fn set_on_inline_key(&self, f: impl Fn(gdk::Key, gdk::ModifierType) -> glib::Propagation + 'static) {
+        *self.on_inline_key.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn set_on_hide(&self, f: impl Fn() + 'static) {
+        *self.on_hide.borrow_mut() = Some(Box::new(f));
     }
 
     fn query(&self) {
@@ -551,6 +602,16 @@ impl Launcher {
 
     fn on_key(&self, key: gdk::Key, state: gdk::ModifierType) -> glib::Propagation {
         let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        if self.stack.visible_child_name().as_deref() == Some("inline") {
+            if key == gdk::Key::Escape {
+                self.hide();
+                return glib::Propagation::Stop;
+            }
+            if let Some(f) = self.on_inline_key.borrow().as_ref() {
+                return f(key, state);
+            }
+            return glib::Propagation::Proceed;
+        }
         if self.menu.borrow().is_some() {
             match key {
                 gdk::Key::Escape => self.menu_back(),

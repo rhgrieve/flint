@@ -220,3 +220,12 @@ button.flat-icon.small-icon {
 .log-scroll scrollbar trough {
   min-height: 0;
 }
+
+/* An inline answer sits inside the launcher panel, which already draws the
+   background and border. */
+.card.inline {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+}

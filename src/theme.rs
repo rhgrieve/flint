@@ -7,7 +7,9 @@ use gtk::prelude::*;
 use gtk::{gdk, gio};
 use std::path::PathBuf;
 
-/// (flint colour, Noctalia keys in order of preference, alpha)
+/// (flint colour, Noctalia keys in order of preference, alpha). Status dots
+/// (running, needs you, done) keep their built-in colours: a theme accent can
+/// be amber, which would make "running" look like "needs you".
 const MAP: &[(&str, &[&str], f64)] = &[
     ("flint_bg", &["surface"], 0.88),
     ("flint_card_bg", &["surface"], 0.82),
@@ -19,7 +21,6 @@ const MAP: &[(&str, &[&str], f64)] = &[
     ("flint_accent", &["primary"], 1.0),
     ("flint_accent_fg", &["primary"], 1.0),
     ("flint_accent_bg", &["primary"], 0.16),
-    ("flint_running", &["primary"], 1.0),
     ("flint_failed", &["error"], 1.0),
     ("flint_error_fg", &["error"], 1.0),
     ("flint_stopped", &["on_surface_variant", "outline"], 1.0),
