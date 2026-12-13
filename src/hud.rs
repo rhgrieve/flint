@@ -36,7 +36,16 @@ struct Card {
     scroller: gtk::ScrolledWindow,
     reply: gtk::Entry,
     state: Cell<State>,
+    /// Harness label shown in the meta line.
+    label: String,
+    /// When the current turn started, and how long it took once it ended.
     started: Cell<Instant>,
+    took: Cell<u64>,
+    /// Ticks the meta line once a second while Running or NeedsYou.
+    ticker: RefCell<Option<glib::SourceId>>,
+    /// Pending auto-dismissal after the card turns Done.
+    dismiss_timer: RefCell<Option<glib::SourceId>>,
+    hovered: Cell<bool>,
     text: RefCell<Option<(gtk::Label, String)>>,
     tools: RefCell<HashMap<String, gtk::Label>>,
     perms: RefCell<Vec<Pending>>,
@@ -136,18 +145,6 @@ impl Hud {
             t.on_key(key, state)
         });
         this.window.add_controller(keys);
-
-        // Elapsed-time ticker.
-        let w = Rc::downgrade(&this);
-        glib::timeout_add_seconds_local(1, move || {
-            let Some(t) = w.upgrade() else { return glib::ControlFlow::Break };
-            for c in t.cards.borrow().iter() {
-                if matches!(c.state.get(), State::Running | State::NeedsYou) {
-                    c.update_meta();
-                }
-            }
-            glib::ControlFlow::Continue
-        });
         this
     }
 
@@ -268,7 +265,12 @@ impl Hud {
             scroller,
             reply,
             state: Cell::new(State::Running),
+            label,
             started: Cell::new(Instant::now()),
+            took: Cell::new(0),
+            ticker: RefCell::new(None),
+            dismiss_timer: RefCell::new(None),
+            hovered: Cell::new(false),
             text: RefCell::new(None),
             tools: RefCell::new(HashMap::new()),
             perms: RefCell::new(vec![]),
@@ -280,7 +282,26 @@ impl Hud {
             expand_btn,
         });
         card.root.set_size_request(self.sizes[0].0, -1);
-        card.update_meta();
+        card.set_state(State::Running);
+
+        // Hovering a finished card keeps it from auto-dismissing.
+        let motion = gtk::EventControllerMotion::new();
+        let c = Rc::downgrade(&card);
+        motion.connect_enter(move |_, _, _| {
+            if let Some(c) = c.upgrade() { c.hovered.set(true) }
+        });
+        let c = Rc::downgrade(&card);
+        motion.connect_leave(move |_| {
+            if let Some(c) = c.upgrade() { c.hovered.set(false) }
+        });
+        card.root.add_controller(motion);
+        // So does starting to type a reply.
+        let c = Rc::downgrade(&card);
+        card.reply.connect_changed(move |e| {
+            if let Some(c) = c.upgrade().filter(|_| !e.text().is_empty()) {
+                c.cancel_dismiss();
+            }
+        });
 
         let (w, c) = (Rc::downgrade(self), Rc::downgrade(&card));
         close.connect_clicked(move |_| {
@@ -312,8 +333,9 @@ impl Hud {
             c.push_label(&format!("› {text}"), "user-msg");
             h.relayout();
             *c.text.borrow_mut() = None;
-            c.set_state(State::Running);
+            // A follow-up is a new turn: restart the clock.
             c.started.set(Instant::now());
+            c.set_state(State::Running);
             let _ = c.cmd.send_blocking(Cmd::Prompt(text));
             h.unfocus();
         });
@@ -321,6 +343,10 @@ impl Hud {
     }
 
     fn handle(self: &Rc<Self>, c: &Rc<Card>, ev: Event) {
+        // New activity cancels a pending auto-dismissal.
+        if !matches!(ev, Event::Session(_) | Event::Exited) {
+            c.cancel_dismiss();
+        }
         match ev {
             Event::Session(s) => {
                 let mut e = c.entry.borrow_mut();
@@ -388,16 +414,8 @@ impl Hud {
                 }
                 self.record_status(c, "done");
                 notify(&self.cfg, "Flint task finished", &c.title);
-                let secs = self.cfg.agent.auto_dismiss_secs;
-                if secs > 0 {
-                    let (w, cc) = (Rc::downgrade(self), Rc::downgrade(c));
-                    glib::timeout_add_seconds_local_once(secs as u32, move || {
-                        if let (Some(h), Some(c)) = (w.upgrade(), cc.upgrade()) {
-                            if c.state.get() == State::Done && c.reply.text().is_empty() && !c.reply.has_focus() {
-                                h.dismiss(&c);
-                            }
-                        }
-                    });
+                if c.state.get() == State::Done {
+                    self.schedule_dismiss(c);
                 }
             }
             Event::Notice(n) => {
@@ -487,7 +505,7 @@ impl Hud {
         c.perms.borrow_mut().push(Pending { req, options, widget: b });
     }
 
-    fn answer(self: &Rc<Self>, c: &Card, req: &Value, option: Option<String>) {
+    fn answer(self: &Rc<Self>, c: &Rc<Card>, req: &Value, option: Option<String>) {
         let mut perms = c.perms.borrow_mut();
         if let Some(pos) = perms.iter().position(|p| &p.req == req) {
             let p = perms.remove(pos);
@@ -521,9 +539,38 @@ impl Hud {
         c.scroll_to_end();
     }
 
+    /// Dismiss a Done card after `agent.auto_dismiss_secs`, unless you're
+    /// using the HUD, pointing at the card, or typing a reply.
+    fn schedule_dismiss(self: &Rc<Self>, c: &Rc<Card>) {
+        let secs = self.cfg.agent.auto_dismiss_secs;
+        if secs == 0 {
+            return;
+        }
+        c.cancel_dismiss();
+        let (w, cc) = (Rc::downgrade(self), Rc::downgrade(c));
+        let id = glib::timeout_add_seconds_local_once(secs.min(u32::MAX as u64) as u32, move || {
+            let (Some(h), Some(c)) = (w.upgrade(), cc.upgrade()) else { return };
+            // The source is done; forget its id so it isn't removed twice.
+            c.dismiss_timer.take();
+            if c.state.get() != State::Done || !c.reply.text().is_empty() {
+                return;
+            }
+            if c.hovered.get() || h.focused.get() || h.window.is_active() {
+                h.schedule_dismiss(&c); // try again later
+            } else {
+                h.dismiss(&c);
+            }
+        });
+        *c.dismiss_timer.borrow_mut() = Some(id);
+    }
+
     fn dismiss(self: &Rc<Self>, c: &Rc<Card>) {
         if matches!(c.state.get(), State::Running | State::NeedsYou) {
             self.record_status(c, "stopped");
+        }
+        c.cancel_dismiss();
+        if let Some(id) = c.ticker.take() {
+            id.remove();
         }
         let _ = c.cmd.send_blocking(Cmd::Kill);
         self.stack.remove(&c.root);
@@ -665,8 +712,25 @@ impl Hud {
 }
 
 impl Card {
-    fn set_state(&self, s: State) {
+    fn set_state(self: &Rc<Self>, s: State) {
         self.state.set(s);
+        let active = matches!(s, State::Running | State::NeedsYou);
+        if active && self.ticker.borrow().is_none() {
+            let c = Rc::downgrade(self);
+            let id = glib::timeout_add_seconds_local(1, move || match c.upgrade() {
+                Some(c) => {
+                    c.update_meta();
+                    glib::ControlFlow::Continue
+                }
+                None => glib::ControlFlow::Break,
+            });
+            *self.ticker.borrow_mut() = Some(id);
+        } else if !active {
+            if let Some(id) = self.ticker.take() {
+                id.remove();
+                self.took.set(self.started.get().elapsed().as_secs());
+            }
+        }
         for k in ["needs-you", "done", "failed", "stopped"] {
             self.dot.remove_css_class(k);
         }
@@ -680,22 +744,23 @@ impl Card {
         self.update_meta();
     }
 
+    fn cancel_dismiss(&self) {
+        if let Some(id) = self.dismiss_timer.take() {
+            id.remove();
+        }
+    }
+
     fn update_meta(&self) {
-        let secs = self.started.get().elapsed().as_secs();
-        let label = self.meta.tooltip_text().map(|s| s.to_string());
-        let harness = label.unwrap_or_else(|| {
-            let t = self.meta.text().to_string();
-            self.meta.set_tooltip_text(Some(&t));
-            t
-        });
+        let now = fmt_duration(self.started.get().elapsed().as_secs());
+        let took = fmt_duration(self.took.get());
         let state = match self.state.get() {
-            State::Running => format!("{}:{:02}", secs / 60, secs % 60),
-            State::NeedsYou => "needs you".into(),
-            State::Done => "done".into(),
-            State::Failed => "failed".into(),
-            State::Stopped => "stopped".into(),
+            State::Running => format!("running · {now}"),
+            State::NeedsYou => format!("needs you · {now}"),
+            State::Done => format!("done in {took}"),
+            State::Failed => format!("failed after {took}"),
+            State::Stopped => format!("stopped after {took}"),
         };
-        self.meta.set_text(&format!("{harness} · {state}"));
+        self.meta.set_text(&format!("{} · {state}", self.label));
     }
 
     fn push_label(&self, text: &str, class: &str) -> gtk::Label {
@@ -743,5 +808,25 @@ impl Card {
     fn scroll_to_end(&self) {
         let adj = self.scroller.vadjustment();
         glib::idle_add_local_once(move || adj.set_value(adj.upper()));
+    }
+}
+
+/// "0:42", "1:13", "1:02:03".
+fn fmt_duration(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_duration;
+
+    #[test]
+    fn durations() {
+        assert_eq!(fmt_duration(0), "0:00");
+        assert_eq!(fmt_duration(42), "0:42");
+        assert_eq!(fmt_duration(73), "1:13");
+        assert_eq!(fmt_duration(600), "10:00");
+        assert_eq!(fmt_duration(3723), "1:02:03");
     }
 }

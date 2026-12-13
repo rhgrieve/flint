@@ -16,17 +16,42 @@ A Raycast-style launcher for niri/Wayland that also runs throwaway agent tasks
 ## CLI
 
 ```
-flint daemon            # started by niri at login
+flint daemon            # runs in the foreground; started at login (see below)
 flint toggle | show [query] | hide | focus-hud
 flint ask "<prompt>"    # start a task from scripts
 ```
+
+## Starting at login
+
+Pick one of these, not both (a second daemon exits with "another flint daemon
+is already running").
+
+- **niri**: add `spawn-at-startup "flint" "daemon"` to `~/.config/niri/config.kdl`.
+  Simplest; the daemon lives and dies with the session.
+- **systemd user service**: `contrib/flint.service` restarts the daemon if it
+  crashes and puts its output in the journal (`journalctl --user -u flint`).
+  It needs niri started as a systemd session (`niri-session`, or niri's
+  `graphical-session.target` integration) so `WAYLAND_DISPLAY` reaches the
+  user manager.
+  ```
+  install -Dm644 contrib/flint.service ~/.config/systemd/user/flint.service
+  systemctl --user daemon-reload && systemctl --user enable --now flint
+  ```
+
+Either way, any `flint` command starts a detached daemon itself if none is
+listening on `$XDG_RUNTIME_DIR/flint.sock`. That daemon isn't managed by
+systemd: if you use the unit and a command races it at login (or runs while
+the service is restarting), `systemctl --user restart flint` after stopping
+the stray one (`pkill -f 'flint daemon'`) puts systemd back in charge.
 
 ## Config
 
 `~/.config/flint/config.toml` (written on first run). Harnesses use ACP
 (Agent Client Protocol) for streaming, approvals and follow-ups, or `raw` for any
 one-shot CLI. Agent runs happen in `~/.local/share/flint/workspace` so they don't
-clutter your normal session lists. History: `~/.local/state/flint/history.jsonl`.
+clutter your normal session lists. Cards show the elapsed time of the current
+turn; set `agent.auto_dismiss_secs` to clear finished cards after a while (not
+while you're hovering one, typing a reply, or the HUD has focus). History: `~/.local/state/flint/history.jsonl`.
 Agent stderr logs: `~/.local/state/flint/logs/`.
 
 ## Build
