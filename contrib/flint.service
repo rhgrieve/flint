@@ -1,0 +1,16 @@
+# Flint daemon as a systemd user service (alternative to niri spawn-at-startup).
+#   install -Dm644 contrib/flint.service ~/.config/systemd/user/flint.service
+#   systemctl --user daemon-reload && systemctl --user enable --now flint
+[Unit]
+Description=Flint launcher and agent HUD
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/flint daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
